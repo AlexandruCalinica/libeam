@@ -859,6 +859,28 @@ const result = await actorRef.call(message, timeout?);
 actorRef.cast(message);
 ```
 
+#### Message ordering and one-at-a-time processing
+
+Every call and cast goes through the target actor's mailbox, whether it was sent
+from the same node or from another node. An actor runs one handler at a time:
+while a handler is suspended on `await`, newly arriving messages wait in the
+mailbox and run in arrival order once it returns. Stashing, `handleContinue`,
+idle timeouts, mailbox bounds and telemetry apply to remote messages exactly as
+to local ones. Messages sent from one node to one actor arrive in send order.
+
+System traffic (heartbeats, watches, links, child supervision, migration) never
+waits in an actor's mailbox, so a busy actor does not stall failure detection.
+
+As in Erlang/OTP, a synchronous call cycle cannot re-enter a handler. If actor A
+calls B and B's handler calls back into A, the callback waits for A's current
+handler, so B's inner call times out. The callback is not dropped: it stays
+queued and runs after A's handler returns. Break such cycles with a `cast`
+(for example, B casts its answer back to A instead of calling).
+
+> **Changed in 0.4.0:** before 0.4.0, calls and casts arriving from another node
+> skipped the mailbox and could run while one of the actor's handlers was
+> suspended. See [CHANGELOG.md](CHANGELOG.md).
+
 ### Agent
 
 State management abstraction for simple key-value storage.

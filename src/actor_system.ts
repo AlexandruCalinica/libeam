@@ -2889,55 +2889,70 @@ export class ActorSystem implements HealthCheckable {
     }
 
     if (nodeId === this.id && this.actors.has(id)) {
-      const mailbox = this.mailboxes.get(id);
-      if (!mailbox) {
-        throw new ActorNotFoundError(id, this.id);
-      }
-
-      // Fast path: invoke handleCall synchronously when the actor is idle.
-      // Skips Promise + setTimeout + setImmediate round-trip (~14µs → ~1-2µs).
-      // Conditions: actor not currently processing, not paused, mailbox empty
-      // (empty mailbox guarantees message ordering is preserved).
-      const actor = this.actors.get(id);
-      if (
-        actor &&
-        !this.processingActors.has(id) &&
-        !this.pausedMailboxes.has(id) &&
-        mailbox.length === 0
-      ) {
-        return this._syncLocalCall(id, actor, message, timeout, mailbox);
-      }
-
-      // Slow path: queue through mailbox for stashing / ordering
-      return new Promise((resolve, reject) => {
-        const stashedMessage: StashedMessage = {
-          type: "call",
-          message,
-          resolve,
-          reject,
-          timer: setTimeout(() => {
-            reject(new TimeoutError("actor call", timeout));
-          }, timeout),
-        };
-
-        try {
-          const enqueued = mailbox.enqueue(stashedMessage);
-          if (!enqueued) {
-            clearTimeout(stashedMessage.timer);
-            telemetry.execute(TelemetryEvents.mailbox.overflow, {}, { actor_id: id, message_type: "call" });
-            reject(new MailboxFullError());
-          } else {
-            this.scheduleProcessMailbox(id);
-          }
-        } catch (err) {
-          clearTimeout(stashedMessage.timer);
-          reject(err);
-        }
-      });
-    } else {
-      // Remote actor
-      return this.transport.request(nodeId, { actorId, message }, timeout);
+      return this._localCall(id, message, timeout);
     }
+
+    // Remote actor. The timeout travels with the request so the receiving
+    // node can bound how long the call waits in the actor's mailbox.
+    return this.transport.request(
+      nodeId,
+      { actorId, message, timeout },
+      timeout,
+    );
+  }
+
+  /**
+   * Delivers a call to a local actor through its mailbox. Used for calls from
+   * this node (via dispatchCall) and for calls arriving from other nodes (via
+   * _handleRpcCall), so both get the same one-at-a-time, FIFO processing,
+   * stashing, idle-timeout, paused-mailbox, bounds and telemetry semantics.
+   */
+  private _localCall(id: string, message: any, timeout: number): Promise<any> {
+    const mailbox = this.mailboxes.get(id);
+    if (!mailbox) {
+      throw new ActorNotFoundError(id, this.id);
+    }
+
+    // Fast path: invoke handleCall synchronously when the actor is idle.
+    // Skips Promise + setTimeout + setImmediate round-trip (~14µs → ~1-2µs).
+    // Conditions: actor not currently processing, not paused, mailbox empty
+    // (empty mailbox guarantees message ordering is preserved).
+    const actor = this.actors.get(id);
+    if (
+      actor &&
+      !this.processingActors.has(id) &&
+      !this.pausedMailboxes.has(id) &&
+      mailbox.length === 0
+    ) {
+      return this._syncLocalCall(id, actor, message, timeout, mailbox);
+    }
+
+    // Slow path: queue through mailbox for stashing / ordering
+    return new Promise((resolve, reject) => {
+      const stashedMessage: StashedMessage = {
+        type: "call",
+        message,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          reject(new TimeoutError("actor call", timeout));
+        }, timeout),
+      };
+
+      try {
+        const enqueued = mailbox.enqueue(stashedMessage);
+        if (!enqueued) {
+          clearTimeout(stashedMessage.timer);
+          telemetry.execute(TelemetryEvents.mailbox.overflow, {}, { actor_id: id, message_type: "call" });
+          reject(new MailboxFullError());
+        } else {
+          this.scheduleProcessMailbox(id);
+        }
+      } catch (err) {
+        clearTimeout(stashedMessage.timer);
+        reject(err);
+      }
+    });
   }
 
   dispatchCast(actorId: ActorId, message: any): void {
@@ -2946,16 +2961,7 @@ export class ActorSystem implements HealthCheckable {
     // Fast path: local unnamed actor (most GenStage traffic)
     if (!name && systemId === this.id) {
       if (!this.actors.has(id)) return;
-      const mailbox = this.mailboxes.get(id);
-      if (mailbox) {
-        try {
-          mailbox.enqueue({ type: "cast", message });
-          this.scheduleProcessMailbox(id);
-        } catch (err) {
-          if (!(err instanceof MailboxFullError)) throw err;
-          telemetry.execute(TelemetryEvents.mailbox.overflow, {}, { actor_id: id, message_type: "cast" });
-        }
-      }
+      this._localCast(id, message);
       return;
     }
 
@@ -2977,24 +2983,32 @@ export class ActorSystem implements HealthCheckable {
     }
 
     if (nodeId === this.id && this.actors.has(id)) {
-      const mailbox = this.mailboxes.get(id);
-      if (mailbox) {
-        try {
-          mailbox.enqueue({ type: "cast", message });
-          this.scheduleProcessMailbox(id);
-        } catch (err) {
-          if (!(err instanceof MailboxFullError)) {
-            throw err;
-          }
-          telemetry.execute(TelemetryEvents.mailbox.overflow, {}, { actor_id: id, message_type: "cast" });
-        }
-      }
+      this._localCast(id, message);
     } else {
       await this.transport.send(nodeId, {
         type: "cast",
         actorId,
         message,
       });
+    }
+  }
+
+  /**
+   * Enqueues a cast to a local actor's mailbox. Used for casts from this node
+   * (via dispatchCast) and for casts arriving from other nodes (via
+   * _handleRpcCast), so both are processed one at a time, in order, with
+   * handler errors routed to the supervisor by processMailbox.
+   * A full mailbox drops the cast and emits overflow telemetry.
+   */
+  private _localCast(id: string, message: any): void {
+    const mailbox = this.mailboxes.get(id);
+    if (!mailbox) return;
+    try {
+      mailbox.enqueue({ type: "cast", message });
+      this.scheduleProcessMailbox(id);
+    } catch (err) {
+      if (!(err instanceof MailboxFullError)) throw err;
+      telemetry.execute(TelemetryEvents.mailbox.overflow, {}, { actor_id: id, message_type: "cast" });
     }
   }
 
@@ -3224,14 +3238,24 @@ export class ActorSystem implements HealthCheckable {
       return this._handleMigrateRollback(rpcMessage);
     }
 
-    // Handle actor call
+    // Handle actor call. Deliver through the actor's mailbox like a local
+    // call, so a remote call never runs while another handler is in progress.
+    // System RPC types above stay out of the mailbox so a busy actor cannot
+    // stall failure detection, supervision or migration.
+    //
+    // The sender's timeout bounds how long the call may wait here. This node
+    // starts its timer only after the request arrives, so the caller's
+    // transport timeout always fires first and owns the error it reports.
+    // Requests from senders that predate the field use the default timeout.
     const { actorId, message } = rpcMessage;
-    const actor = this.actors.get(actorId.id);
-
-    if (!actor) {
+    if (!this.actors.has(actorId.id)) {
       throw new ActorNotFoundError(actorId.id, this.id);
     }
-    return actor.handleCall(message);
+    const timeout =
+      typeof rpcMessage.timeout === "number" && rpcMessage.timeout > 0
+        ? rpcMessage.timeout
+        : this.timeouts.defaultCallTimeout;
+    return this._localCall(actorId.id, message, timeout);
   }
 
   /**
@@ -4524,8 +4548,7 @@ export class ActorSystem implements HealthCheckable {
     }
 
     if (type === "cast") {
-      const actor = this.actors.get(actorId.id);
-      if (!actor) {
+      if (!this.actors.has(actorId.id)) {
         // Actor may not have been created yet, or was stopped.
         // This is fire-and-forget, so we log and drop it.
         this.log.debug("Cast message dropped: actor not found", {
@@ -4534,20 +4557,9 @@ export class ActorSystem implements HealthCheckable {
         return;
       }
 
-      // Wrap in try-catch and route errors through supervisor
-      try {
-        const result = actor.handleCast(message);
-        // Handle async handleCast
-        if (result instanceof Promise) {
-          result.catch((err) => {
-            const actorRef = new ActorRef(actorId, this);
-            this.supervisor.handleCrash(actorRef, err);
-          });
-        }
-      } catch (err) {
-        const actorRef = new ActorRef(actorId, this);
-        this.supervisor.handleCrash(actorRef, err);
-      }
+      // Deliver through the mailbox like a local cast: processed one at a
+      // time and in order, with handler errors routed to the supervisor.
+      this._localCast(actorId.id, message);
     }
   }
 
@@ -4577,6 +4589,14 @@ export class ActorSystem implements HealthCheckable {
 
     if (!mailbox || !actor || this.pausedMailboxes.has(id)) {
       this.mailboxScheduled.delete(id);
+      return;
+    }
+
+    // A handler is already running for this actor (a fast-path call awaiting
+    // its result, or another processMailbox batch). Never start a second one:
+    // that would run handlers concurrently. Leave mailboxScheduled set; the
+    // running holder reschedules processing or clears the flag when it ends.
+    if (this.processingActors.has(id)) {
       return;
     }
 
