@@ -9,8 +9,8 @@
   while one of its handlers was suspended on `await`: concurrent remote calls
   interleaved, and call cycles across nodes re-entered a suspended handler. Now
   remote messages are queued and processed one at a time, in order, together
-  with local messages, with the same stashing, `handleContinue`, idle-timeout,
-  paused-mailbox (migration), mailbox-bound/overflow and telemetry behaviour.
+  with local messages, with the same stashing, idle-timeout, paused-mailbox
+  (migration), mailbox-bound/overflow and telemetry behaviour.
 - **Cross-node call cycles now time out instead of re-entering.** If A calls B
   and B's handler calls back into A, the inner call waits for A's handler and
   times out on B's side (Erlang/OTP semantics). The queued callback still runs

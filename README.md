@@ -864,9 +864,9 @@ actorRef.cast(message);
 Every call and cast goes through the target actor's mailbox, whether it was sent
 from the same node or from another node. An actor runs one handler at a time:
 while a handler is suspended on `await`, newly arriving messages wait in the
-mailbox and run in arrival order once it returns. Stashing, `handleContinue`,
-idle timeouts, mailbox bounds and telemetry apply to remote messages exactly as
-to local ones. Messages sent from one node to one actor arrive in send order.
+mailbox and run in arrival order once it returns. Stashing, idle timeouts,
+mailbox bounds, paused mailboxes during migration and telemetry apply to remote
+messages exactly as to local ones.
 
 System traffic (heartbeats, watches, links, child supervision, migration) never
 waits in an actor's mailbox, so a busy actor does not stall failure detection.

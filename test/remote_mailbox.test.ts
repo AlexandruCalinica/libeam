@@ -45,6 +45,13 @@ class MockCluster implements Cluster {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// A promise the test resolves to let a "gated" handler finish.
+let releaseGate: () => void = () => {};
+let gate: Promise<void> = Promise.resolve();
+function closeGate(): void {
+  gate = new Promise<void>((r) => (releaseGate = r));
+}
+
 /** Records the order in which its handlers start and finish. */
 class RecorderActor extends Actor {
   log: string[] = [];
@@ -54,6 +61,11 @@ class RecorderActor extends Actor {
       case "hold":
         this.log.push(`${message.tag}:start`);
         await sleep(message.ms);
+        this.log.push(`${message.tag}:end`);
+        return message.tag;
+      case "gated":
+        this.log.push(`${message.tag}:start`);
+        await gate;
         this.log.push(`${message.tag}:end`);
         return message.tag;
       case "record":
@@ -241,16 +253,22 @@ describe("Inbound remote messages use the actor mailbox", () => {
     const local = node1.spawn(RecorderActor);
     const remote = remoteRef(node2, "node1", local);
 
-    const held = local.call({ type: "hold", tag: "hold", ms: 300 });
-    await sleep(20);
+    closeGate();
+    const held = local.call({ type: "gated", tag: "hold" }, 10000);
     remote.cast({ type: "record", tag: "r1" });
     remote.cast({ type: "record", tag: "r2" });
-    const r3 = remote.call({ type: "record", tag: "r3" });
+    const r3 = remote.call({ type: "record", tag: "r3" }, 10000);
     remote.cast({ type: "record", tag: "r4" });
-    // Let the remote messages arrive (and queue) before the local ones.
-    await sleep(100);
+    // Wait until the remote messages have arrived and queued behind the held
+    // handler, then send local ones; release the handler once all are queued.
+    await vi.waitFor(
+      () => expect(node1.getPendingMessages(local.id.id)).toHaveLength(4),
+      { timeout: 5000 },
+    );
     local.cast({ type: "record", tag: "l5" });
-    const l6 = local.call({ type: "record", tag: "l6" });
+    const l6 = local.call({ type: "record", tag: "l6" }, 10000);
+    expect(node1.getPendingMessages(local.id.id)).toHaveLength(6);
+    releaseGate();
 
     await Promise.all([held, r3, l6]);
     expect(await local.call({ type: "log" })).toEqual([
