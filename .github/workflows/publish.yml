@@ -3,9 +3,22 @@ name: Publish
 on:
   release:
     types: [published]
+  # Manual (re)publish of the version on the selected ref, e.g. when one
+  # registry failed during a release. Choose which registries to publish to.
+  workflow_dispatch:
+    inputs:
+      registry:
+        description: Registries to publish to
+        type: choice
+        options: [both, npm, jsr]
+        default: both
 
 jobs:
+  # npm publishes through trusted publishing (OIDC): no NPM_TOKEN. The
+  # trusted publisher on npmjs.com must name this repo and `publish.yml`.
+  # Provenance is generated automatically for public packages.
   publish-npm:
+    if: github.event_name == 'release' || inputs.registry != 'jsr'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -15,18 +28,20 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # Node 24 ships npm 11; trusted publishing needs npm >= 11.5.1.
+          node-version: 24
           registry-url: https://registry.npmjs.org
           cache: pnpm
+      - run: npm install -g npm@^11.5.1
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm build
       - run: pnpm test:ci
-      - run: pnpm publish --provenance --access public --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # npm (not pnpm) publishes: npm's CLI performs the OIDC exchange.
+      - run: npm publish --access public
 
   publish-jsr:
+    if: github.event_name == 'release' || inputs.registry != 'npm'
     runs-on: ubuntu-latest
     permissions:
       contents: read
