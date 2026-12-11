@@ -6,7 +6,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "libeam": "./dist/cli/index.js"
+    "libeam": "dist/cli/index.js"
   },
   "exports": {
     ".": {
@@ -52,7 +52,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/AlexandruCalinica/libeam"
+    "url": "git+https://github.com/AlexandruCalinica/libeam.git"
   },
   "author": "",
   "license": "ISC",
