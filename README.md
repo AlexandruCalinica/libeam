@@ -440,7 +440,7 @@ The factory function receives:
 
 **ActorBuilder (self) Methods:**
 - `onCall(name, handler)`: Register a request-reply handler
-- `onCast(name, handler)`: Register a fire-and-forget handler
+- `onCast(name, handler)`: Register a fire-and-forget handler (the sender does not wait; an async handler is awaited by the actor before its next message)
 - `onInfo(type, handler)`: Register a handler for system messages (`"down"`, `"exit"`, `"timeout"`, `"moved"`)
 - `onTerminate(handler)`: Cleanup logic
 - `onContinue(handler)`: Deferred initialization
@@ -868,6 +868,14 @@ mailbox and run in arrival order once it returns. Stashing, idle timeouts,
 mailbox bounds, paused mailboxes during migration and telemetry apply to remote
 messages exactly as to local ones.
 
+Async handlers count as running until their promise settles. This holds for
+cast handlers too (`onCast` in `createActor`, or `handleCast` in a class actor):
+casts to one actor run one after another, a call sent after a cast waits for it,
+and a rejected cast handler is reported to the supervisor like a thrown error.
+To start background work from a handler without blocking the actor, don't
+return or await its promise (for example `void doWork()`), and handle its errors
+yourself.
+
 System traffic (heartbeats, watches, links, child supervision, migration) never
 waits in an actor's mailbox, so a busy actor does not stall failure detection.
 
@@ -880,6 +888,9 @@ queued and runs after A's handler returns. Break such cycles with a `cast`
 > **Changed in 0.4.0:** before 0.4.0, calls and casts arriving from another node
 > skipped the mailbox and could run while one of the actor's handlers was
 > suspended. See [CHANGELOG.md](CHANGELOG.md).
+>
+> **Changed in 0.5.0:** before 0.5.0, async `onCast` handlers of `createActor`
+> actors were not awaited, so casts to one actor could run concurrently.
 
 ### Agent
 

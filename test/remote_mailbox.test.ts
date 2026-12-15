@@ -14,6 +14,7 @@ import {
   Cluster,
   LocalRegistry,
   ZeroMQTransport,
+  createActor,
 } from "../src";
 
 async function findAvailableTcpPort(): Promise<number> {
@@ -294,6 +295,30 @@ describe("Inbound remote messages use the actor mailbox", () => {
     const [ref, err] = handleCrash.mock.calls[0] as [ActorRef, Error];
     expect(ref.id.id).toBe(local.id.id);
     expect(err.message).toBe("remote cast boom");
+  });
+
+  it("awaits async cast handlers of a functional actor for remote casts", async () => {
+    const stats = { active: 0, maxActive: 0, log: [] as string[] };
+    const Worker = createActor((ctx, self) =>
+      self.onCast("work", async (tag: string) => {
+        stats.active++;
+        stats.maxActive = Math.max(stats.maxActive, stats.active);
+        stats.log.push(`${tag}:start`);
+        await new Promise((r) => setTimeout(r, 20));
+        stats.log.push(`${tag}:end`);
+        stats.active--;
+      }),
+    );
+    const local = node1.spawn(Worker);
+    const remote = remoteRef(node2, "node1", local);
+
+    for (const tag of ["r1", "r2", "r3"]) {
+      remote.cast({ method: "work", args: [tag] });
+    }
+
+    await vi.waitFor(() => expect(stats.log).toHaveLength(6), { timeout: 3000 });
+    expect(stats.maxActive).toBe(1);
+    expect(stats.log).toEqual(["r1:start", "r1:end", "r2:start", "r2:end", "r3:start", "r3:end"]);
   });
 
   it("replies to a stashed remote call once it is unstashed", async () => {
