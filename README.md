@@ -440,7 +440,7 @@ The factory function receives:
 
 **ActorBuilder (self) Methods:**
 - `onCall(name, handler)`: Register a request-reply handler
-- `onCast(name, handler)`: Register a fire-and-forget handler
+- `onCast(name, handler)`: Register a fire-and-forget handler (the sender does not wait; an async handler is awaited by the actor before its next message)
 - `onInfo(type, handler)`: Register a handler for system messages (`"down"`, `"exit"`, `"timeout"`, `"moved"`)
 - `onTerminate(handler)`: Cleanup logic
 - `onContinue(handler)`: Deferred initialization
