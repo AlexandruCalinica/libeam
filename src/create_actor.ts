@@ -18,7 +18,7 @@ import type {
 } from "./types/functional.js";
 
 type CallHandler = (...args: any[]) => any;
-type CastHandler = (...args: any[]) => void;
+type CastHandler = (...args: any[]) => void | Promise<void>;
 type CallHandlers = Record<string, CallHandler>;
 type CastHandlers = Record<string, CastHandler>;
 
@@ -61,7 +61,7 @@ class ActorBuilderImpl implements ActorBuilder {
     return this;
   }
 
-  onCast<K extends string, THandler extends (...args: any[]) => void>(
+  onCast<K extends string, THandler extends (...args: any[]) => void | Promise<void>>(
     name: K,
     handler: THandler,
   ): this {
@@ -270,10 +270,13 @@ export function createActor<
       return handler(...message.args);
     }
 
-    handleCast(message: CastMessage): void {
+    handleCast(message: CastMessage): void | Promise<void> {
       const handler = this.handlers.casts.get(message.method);
       if (handler) {
-        handler(...message.args);
+        // Return the handler's result so the mailbox awaits async handlers:
+        // casts then run one at a time, in order, and a rejection is routed
+        // to the supervisor like a synchronous throw.
+        return handler(...message.args);
       }
     }
 

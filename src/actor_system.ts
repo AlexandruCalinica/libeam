@@ -3017,13 +3017,14 @@ export class ActorSystem implements HealthCheckable {
    * the mailbox/setImmediate cycle. Used by GenStage consumers to collapse the
    * demand → emit → process pipeline into a tight synchronous loop.
    *
-   * Returns true if the message was processed synchronously.
-   * Returns false if sync processing is not possible (actor not found,
-   * already being processed, async handler, or paused).
-   *
-   * SAFETY: Only safe for local actors where the caller knows the handler
-   * is synchronous. If the handler returns a Promise, this method returns
-   * false and the caller must fall back to normal cast().
+   * Returns true if the message was consumed: either processed synchronously,
+   * or its handler returned a Promise that now runs to completion while the
+   * actor stays locked (later messages wait in the mailbox). The caller must
+   * not send the message again.
+   * Returns false, without running any handler, if sync processing is not
+   * possible (actor not found, paused, already being processed, or messages
+   * already queued, which must run first). The caller then falls back to a
+   * normal cast().
    */
   _syncLocalCast(actorId: string, message: any): boolean {
     // Guard: actor must exist and not be paused
@@ -3034,6 +3035,10 @@ export class ActorSystem implements HealthCheckable {
     // Guard: prevent re-entrant processing
     if (this.processingActors.has(actorId)) return false;
 
+    // Guard: preserve ordering. Messages already in the mailbox run first.
+    const mailbox = this.mailboxes.get(actorId);
+    if (!mailbox || mailbox.length > 0) return false;
+
     const prevMessage = actor.context.currentMessage;
     actor.context.currentMessage = { type: "cast", message };
     this._resetIdleTimeout(actorId, actor);
@@ -3043,40 +3048,37 @@ export class ActorSystem implements HealthCheckable {
     const hasCastTelemetry =
       telemetry.hasHandlers([...TelemetryEvents.actor.handleCast, "stop"]) ||
       telemetry.hasHandlers([...TelemetryEvents.actor.handleCast, "start"]);
+    const castMeta = { actor_id: actorId };
+    const castStart = hasCastTelemetry ? performance.now() : 0;
 
+    let handedOver = false;
     try {
       if (hasCastTelemetry) {
-        const castMeta = { actor_id: actorId };
         telemetry.execute(
           [...TelemetryEvents.actor.handleCast, "start"],
           { system_time: Date.now() },
           castMeta,
         );
-        const castStart = performance.now();
-        const result = actor.handleCast(message);
-        // If handler returns a Promise, we can't process synchronously.
-        // Enqueue normally and let processMailbox handle it.
-        if (result && typeof (result as any).then === "function") {
-          // Restore state — message was not fully processed
-          actor.context.currentMessage = prevMessage;
-          this.processingActors.delete(actorId);
-          return false;
-        }
+      }
+      const result = actor.handleCast(message);
+      if (result && typeof (result as any).then === "function") {
+        // The handler has already started and must not run again. Keep the
+        // actor locked until it settles, then resume normal processing.
+        handedOver = true;
+        this._finishAsyncSyncCast(
+          actorId,
+          actor,
+          result as PromiseLike<unknown>,
+          hasCastTelemetry ? castStart : undefined,
+        );
+        return true;
+      }
+      if (hasCastTelemetry) {
         telemetry.execute(
           [...TelemetryEvents.actor.handleCast, "stop"],
           { duration_ms: performance.now() - castStart },
           castMeta,
         );
-      } else {
-        const result = actor.handleCast(message);
-        // If handler returns a Promise, we can't process synchronously.
-        // Enqueue normally and let processMailbox handle it.
-        if (result && typeof (result as any).then === "function") {
-          // Restore state — message was not fully processed
-          actor.context.currentMessage = prevMessage;
-          this.processingActors.delete(actorId);
-          return false;
-        }
       }
       return true;
     } catch (err) {
@@ -3090,8 +3092,62 @@ export class ActorSystem implements HealthCheckable {
       this.supervisor.handleCrash(actor.self, err);
       return true; // Crash was handled
     } finally {
-      actor.context.currentMessage = prevMessage;
+      // A handed-over handler still runs: it keeps its currentMessage and the
+      // lock until _finishAsyncSyncCast releases them.
+      if (!handedOver) {
+        actor.context.currentMessage = prevMessage;
+        this.processingActors.delete(actorId);
+      }
+    }
+  }
+
+  /**
+   * Completes a cast started by _syncLocalCast whose handler returned a
+   * Promise. Holds the actor's processing lock (and marks the mailbox as
+   * scheduled so it is not processed concurrently) until the handler settles,
+   * routes a rejection to the supervisor, then resumes mailbox processing.
+   */
+  private async _finishAsyncSyncCast(
+    actorId: string,
+    actor: Actor,
+    pending: PromiseLike<unknown>,
+    castStart: number | undefined,
+  ): Promise<void> {
+    this.mailboxScheduled.add(actorId);
+    try {
+      await pending;
+      if (castStart !== undefined) {
+        telemetry.execute(
+          [...TelemetryEvents.actor.handleCast, "stop"],
+          { duration_ms: performance.now() - castStart },
+          { actor_id: actorId },
+        );
+      }
+    } catch (err) {
+      if (castStart !== undefined) {
+        telemetry.execute(
+          [...TelemetryEvents.actor.handleCast, "exception"],
+          { duration_ms: performance.now() - castStart },
+          { actor_id: actorId, error: err },
+        );
+      }
+      if (this.actors.get(actorId) === actor) {
+        this.supervisor.handleCrash(actor.self, err);
+      }
+    } finally {
+      actor.context.currentMessage = undefined;
       this.processingActors.delete(actorId);
+      const mailbox = this.mailboxes.get(actorId);
+      if (
+        mailbox &&
+        mailbox.length > 0 &&
+        this.actors.has(actorId) &&
+        !this.pausedMailboxes.has(actorId)
+      ) {
+        setImmediate(() => this.processMailbox(actorId));
+      } else {
+        this.mailboxScheduled.delete(actorId);
+      }
     }
   }
 

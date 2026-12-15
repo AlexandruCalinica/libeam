@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0
+
+### Behaviour changes
+
+- **Async cast handlers of functional actors are now awaited.** `createActor`
+  discarded the promise returned by an async `onCast` handler, so the mailbox
+  moved on while the handler was still running: several casts to one actor ran
+  concurrently, a call sent after a cast could run before the cast finished, and
+  a rejected handler became an unhandled rejection. Now `onCast` handlers run one
+  at a time, in order, like calls and like class actors' async `handleCast`, and a
+  rejection is reported to the supervisor (restart under the default strategy),
+  exactly like a synchronous throw. This applies to local casts, remote casts
+  and timer messages (`sendAfter`/`sendInterval`). Code that relied on cast
+  handlers overlapping should start the background work without returning its
+  promise (for example `void doWork()`).
+
+### Fixes
+
+- The internal `_syncLocalCast` fast path (used by GenStage) no longer reports
+  "not processed" after an async handler has already started, which made the
+  caller send the message again and run the handler twice. It now keeps the
+  actor locked until the handler settles, routes a rejection to the supervisor,
+  and then resumes the mailbox. It also no longer runs a message ahead of
+  messages already waiting in the mailbox.
+
 ## 0.4.0
 
 ### Behaviour changes
