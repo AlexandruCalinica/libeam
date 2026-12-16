@@ -291,11 +291,22 @@ describe("node failure detected by gossip or heartbeat delivers down / EXIT", ()
 
     // What System.shutdown() does: stop actors, then leave the cluster.
     await peer!.system.shutdown();
-    await peer!.cluster.leave(1, 10);
     peerKilled = true; // already shut down
 
-    // The peer's shutdown itself sends nothing to remote watchers/links; they
-    // are closed when the hub removes the leaving peer. Wait for that.
+    // The peer's shutdown itself notifies remote watchers and linkers.
+    await vi.waitFor(
+      async () => {
+        expect(await watcher.call({ type: "downs" })).toBe(1);
+        expect(await watcher.call({ type: "exits" })).toBe(1);
+      },
+      { timeout: 3000, interval: 20 },
+    );
+    expect((hub!.system as any).remoteWatches.size).toBe(0);
+    expect((hub!.system as any).remoteLinks.size).toBe(0);
+    expect(leaves).not.toHaveBeenCalled();
+
+    // The later leave finds nothing left to close and delivers nothing again.
+    await peer!.cluster.leave(1, 10);
     await vi.waitFor(() => expect(leaves.mock.calls.some(([, i]) => i?.removed)).toBe(true), {
       timeout: 5000,
       interval: 50,
@@ -305,5 +316,25 @@ describe("node failure detected by gossip or heartbeat delivers down / EXIT", ()
     expect(await watcher.call({ type: "exits" })).toBe(1);
     expect(await watcher.call({ type: "reasons" })).toEqual(["normal", "normal"]);
     expect(await linker.call("ping")).toBe("alive");
+  }, 20_000);
+
+  it("delivers shutdown notifications even when the transport disconnects right after", async () => {
+    const { watcher } = await setup({ failureTimeoutMs: 20_000, heartbeat: SLOW_HEARTBEAT });
+
+    // No leave and no grace period before the transport closes. (On
+    // loopback the sends usually flush before close even with linger 0; the
+    // dealer linger covers slower links.)
+    await peer!.system.shutdown();
+    await peer!.transport.disconnect();
+    peerKilled = true;
+
+    await vi.waitFor(
+      async () => {
+        expect(await watcher.call({ type: "downs" })).toBe(1);
+        expect(await watcher.call({ type: "exits" })).toBe(1);
+      },
+      { timeout: 3000, interval: 20 },
+    );
+    expect(await watcher.call({ type: "reasons" })).toEqual(["normal", "normal"]);
   }, 20_000);
 });

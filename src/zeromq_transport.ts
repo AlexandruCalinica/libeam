@@ -4,6 +4,9 @@ import { v4 as uuidv4 } from "uuid";
 import { createLogger, Logger } from "./logger.js";
 import { PeerNotFoundError, TimeoutError, TransportError } from "./errors.js";
 
+/** How long a closing dealer keeps trying to deliver queued messages. */
+const DEALER_CLOSE_LINGER_MS = 500;
+
 interface PendingRequest {
   resolve: (value: any) => void;
   reject: (error: Error) => void;
@@ -148,9 +151,9 @@ export class ZeroMQTransport implements Transport {
     }
     this.pendingRequests.clear();
 
-    // Set linger to 0 so sockets close immediately without waiting
-    // for pending messages. This is critical for test cleanup to avoid
-    // port contention between sequential cluster instances.
+    // Bound sockets close with linger 0 so their ports are released
+    // immediately. This is critical for test cleanup to avoid port
+    // contention between sequential cluster instances.
     if (this.rpcSocket) {
       this.rpcSocket.linger = 0;
       this.rpcSocket.close();
@@ -164,8 +167,12 @@ export class ZeroMQTransport implements Transport {
       this.subSocket.close();
     }
 
+    // Outgoing dealers get a short linger so the last messages queued before
+    // disconnect (e.g. down/EXIT notifications sent during shutdown) are
+    // flushed. Dealers do not bind ports, so this cannot cause port
+    // contention; the linger only bounds how long delivery is attempted.
     for (const connection of this.dealerConnections.values()) {
-      connection.dealer.linger = 0;
+      connection.dealer.linger = DEALER_CLOSE_LINGER_MS;
       connection.dealer.close();
     }
     this.dealerConnections.clear();

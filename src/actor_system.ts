@@ -291,6 +291,8 @@ export class ActorSystem implements HealthCheckable {
   private readonly defaultMailboxConfig: MailboxConfig;
   private readonly log: Logger;
   private _isShuttingDown = false;
+  /** performance.now() deadline for the current shutdown, if any. */
+  private _shutdownDeadline: number | undefined;
   private _isDraining = false;
   private _isRunning = false;
   private readonly pausedMailboxes = new Set<string>();
@@ -479,45 +481,36 @@ export class ActorSystem implements HealthCheckable {
       await this._drainMailboxes(timeout);
     }
 
-    // Stop all actors
-    const actorIds = Array.from(this.actors.keys());
-    const stopPromises = actorIds.map(async (id) => {
-      const actor = this.actors.get(id);
-      if (actor) {
-        const metadata = this.actorMetadata.get(id);
-        const name = metadata?.options.name;
-
-        // Unregister name first
-        if (name) {
-          try {
-            await this.registry.unregister(name);
-          } catch (err) {
-            // Ignore registry errors during shutdown
-          }
-        }
-
-        // Terminate actor
-        try {
-          await Promise.race([
-            Promise.resolve(actor.terminate()),
-            new Promise((_, reject) =>
-              setTimeout(() => reject(new Error("Terminate timeout")), timeout),
-            ),
-          ]);
-        } catch (err) {
-          // Actor failed to terminate gracefully, force cleanup
-        }
-
-        // Cleanup
-        this.processGroups?.leaveAll(id);
-        this.actors.delete(id);
-        this.mailboxes.delete(id);
-        this.actorMetadata.delete(id);
-        this.mailboxScheduled.delete(id);
+    // Stop root actors through stop() so every actor gets the same cleanup as
+    // an explicit stop: children first (local and remote), outgoing watches
+    // removed, timers and idle timeouts cancelled, and watchers/linked actors
+    // (local and remote) notified with reason "normal". Each root is bounded
+    // by the shutdown deadline.
+    this._shutdownDeadline = performance.now() + timeout;
+    const rootRefs: ActorRef[] = [];
+    for (const [id, actor] of this.actors) {
+      if (!this.actorMetadata.get(id)?.parent && actor.self) {
+        rootRefs.push(actor.self);
       }
-    });
+    }
+    await Promise.all(
+      rootRefs.map((ref) =>
+        this._withDeadline(this.stop(ref)).catch((err) => {
+          this.log.warn("Actor did not stop cleanly during shutdown", {
+            actorId: ref.id.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }),
+      ),
+    );
 
-    await Promise.all(stopPromises);
+    // Force-clean anything still present (stop() timed out or threw, or the
+    // actor had no metadata). Notifications are idempotent: entries are
+    // removed as they are sent, so a late-finishing stop() sends nothing twice.
+    const leftoverIds = Array.from(this.actors.keys());
+    await Promise.all(
+      leftoverIds.map((id) => this._forceStopActor(id, timeout)),
+    );
 
     this._isRunning = false;
     telemetry.execute(
@@ -528,6 +521,82 @@ export class ActorSystem implements HealthCheckable {
       },
       { node_id: this.id },
     );
+  }
+
+  /**
+   * Milliseconds left before the shutdown deadline (at least 1), or
+   * undefined when no shutdown is in progress.
+   */
+  private _shutdownRemainingMs(): number | undefined {
+    if (this._shutdownDeadline === undefined) return undefined;
+    return Math.max(1, Math.ceil(this._shutdownDeadline - performance.now()));
+  }
+
+  /** Races a promise against the remaining shutdown time. */
+  private _withDeadline<T>(promise: Promise<T>): Promise<T> {
+    const remaining = this._shutdownRemainingMs();
+    if (remaining === undefined) return promise;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("Shutdown deadline exceeded")),
+        remaining,
+      );
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * Last-resort cleanup for an actor that stop() could not finish during
+   * shutdown. Runs the same notifications and timer cleanup as stop(), but
+   * without the child cascade, and bounds terminate() by the timeout.
+   */
+  private async _forceStopActor(id: string, timeout: number): Promise<void> {
+    const actor = this.actors.get(id);
+    if (!actor) return;
+    const name = this.actorMetadata.get(id)?.options.name;
+    const ref = actor.self;
+
+    if (ref) {
+      for (const watchRef of actor.context.watches.values()) {
+        this.unwatch(watchRef);
+      }
+      this.cancelAllActorTimers(ref);
+      this.notifyWatchers(ref, { type: "normal" });
+      this.notifyLinkedActors(ref, { type: "normal" });
+    }
+    this._clearIdleTimeout(actor);
+
+    if (name) {
+      try {
+        await this.registry.unregister(name);
+      } catch {
+        // Ignore registry errors during shutdown
+      }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.resolve(actor.terminate()),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("Terminate timeout")),
+            timeout,
+          );
+        }),
+      ]);
+    } catch {
+      // Actor failed to terminate gracefully, force cleanup
+    } finally {
+      clearTimeout(timer);
+    }
+
+    this.processGroups?.leaveAll(id);
+    this.actors.delete(id);
+    this.mailboxes.delete(id);
+    this.actorMetadata.delete(id);
+    this.mailboxScheduled.delete(id);
   }
 
   /**
@@ -2760,8 +2829,12 @@ export class ActorSystem implements HealthCheckable {
           // Local child - stop directly
           await this.stop(childRef);
         } else {
-          // Remote child - stop via RPC
-          await this.stopRemoteChild(childRef.id.id);
+          // Remote child - stop via RPC (bounded by the shutdown deadline
+          // when the whole system is shutting down)
+          await this.stopRemoteChild(
+            childRef.id.id,
+            this._shutdownRemainingMs() ?? 5000,
+          );
         }
       }
 
@@ -4251,7 +4324,10 @@ export class ActorSystem implements HealthCheckable {
    * Stops a remote child actor.
    * Called by ChildSupervisor when applying supervision strategies.
    */
-  async stopRemoteChild(childInstanceId: string): Promise<boolean> {
+  async stopRemoteChild(
+    childInstanceId: string,
+    timeoutMs: number = 5000,
+  ): Promise<boolean> {
     const remoteChild = this.remoteChildren.get(childInstanceId);
     if (!remoteChild) {
       this.log.warn("Remote child not found for stop", { childInstanceId });
@@ -4275,7 +4351,7 @@ export class ActorSystem implements HealthCheckable {
           parentNodeId: this.id,
           parentActorId: parentRef.id.id,
         },
-        5000, // 5 second timeout
+        timeoutMs,
       );
 
       // Clean up tracking regardless of response
