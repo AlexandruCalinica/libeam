@@ -115,12 +115,26 @@ describe("node failure detection reaches handleNodeFailure", () => {
     expect(exit.reason.type).toBe("killed");
   });
 
-  it("delivers down when a node leaves gracefully without stopping its actors", async () => {
-    const { watcher } = await watchRemote();
+  it("closes remaining watches and links once a gracefully leaving node is removed", async () => {
+    const { watcher } = await watchRemote({ link: true });
+    const remoteChildren = vi.spyOn(node1 as any, "_handleNodeFailureForRemoteChildren");
 
-    cluster1.emit("member_leave", "node2", { reason: "left" });
+    // Announcement: the node is still stopping its actors, which send their
+    // own down/exit with the real reason. Nothing is closed yet.
+    cluster1.emit("member_leave", "node2", { reason: "left", removed: false });
+    await sleep(50);
+    expect(await watcher.call({ type: "downs" })).toHaveLength(0);
 
+    // Removed from membership: close what is still open.
+    cluster1.emit("member_leave", "node2", { reason: "left", removed: true });
     await vi.waitFor(async () => expect(await watcher.call({ type: "downs" })).toHaveLength(1));
+    await vi.waitFor(async () => expect(await watcher.call({ type: "exits" })).toHaveLength(1));
+    const [down] = (await watcher.call({ type: "downs" })) as DownMessage[];
+    const [exit] = (await watcher.call({ type: "exits" })) as ExitMessage[];
+    expect(down.reason.type).toBe("normal");
+    expect(exit.reason.type).toBe("normal");
+    // A graceful leave is not a crash: remote children are not restarted.
+    expect(remoteChildren).not.toHaveBeenCalled();
   });
 
   it("accepts a bare member_leave(nodeId) from custom clusters", async () => {
@@ -145,16 +159,18 @@ describe("node failure detection reaches handleNodeFailure", () => {
     expect(handled).toHaveBeenCalledTimes(1);
   });
 
-  it("handles a graceful leave followed by the gossip timeout once", async () => {
+  it("handles a graceful leave once, even if a failure is reported afterwards", async () => {
     const { watcher } = await watchRemote();
-    const handled = vi.spyOn(node1 as any, "_handleNodeFailureForRemoteChildren");
+    const watches = vi.spyOn(node1 as any, "_handleNodeFailureForWatches");
 
-    cluster1.emit("member_leave", "node2", { reason: "left" });
-    cluster1.emit("member_leave", "node2", { reason: "left" });
+    cluster1.emit("member_leave", "node2", { reason: "left", removed: false });
+    cluster1.emit("member_leave", "node2", { reason: "left", removed: true });
+    cluster1.emit("member_leave", "node2", { reason: "left", removed: true });
+    (node1 as any).heartbeatManager.emit("node_failed", "node2");
     await sleep(50);
 
     expect(await watcher.call({ type: "downs" })).toHaveLength(1);
-    expect(handled).toHaveBeenCalledTimes(1);
+    expect(watches).toHaveBeenCalledTimes(1);
   });
 
   it("treats a rejoined node as alive: a later failure is handled again", async () => {
@@ -168,6 +184,16 @@ describe("node failure detection reaches handleNodeFailure", () => {
 
     await vi.waitFor(async () => expect(await second.watcher.call({ type: "downs" })).toHaveLength(1));
     expect(await first.watcher.call({ type: "downs" })).toHaveLength(1);
+  });
+
+  it("handles a real failure after a false heartbeat report once gossip shows the node alive", async () => {
+    (node1 as any).heartbeatManager.emit("node_failed", "node2"); // false positive
+    cluster1.emit("member_update", "node2"); // gossip: node2 is alive
+
+    const { watcher } = await watchRemote();
+    cluster1.emit("member_leave", "node2", { reason: "failed" }); // real failure
+
+    await vi.waitFor(async () => expect(await watcher.call({ type: "downs" })).toHaveLength(1));
   });
 
   it("treats a restart with a new generation as the loss of the old incarnation", async () => {

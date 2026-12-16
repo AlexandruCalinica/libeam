@@ -19,6 +19,11 @@ export interface MemberLeaveInfo {
   reason: "left" | "failed";
   /** Generation (incarnation) of the node that left, when known. */
   generation?: number;
+  /**
+   * False when a node has only announced that it is leaving (it may still be
+   * stopping its actors); true or absent once it is gone from membership.
+   */
+  removed?: boolean;
 }
 
 /**
@@ -55,9 +60,10 @@ export interface Cluster {
 
   /**
    * Membership events. The ActorSystem listens to:
-   * - `member_join(nodeId)`
-   * - `member_leave(nodeId, info?: MemberLeaveInfo)`: the node failed or left;
-   *   watchers, links and remote children on it are notified.
+   * - `member_join(nodeId)`, `member_update(nodeId)`: the node is alive.
+   * - `member_leave(nodeId, info?: MemberLeaveInfo)`: the node failed or left.
+   *   On a failure, watchers, links and remote children on it are notified;
+   *   on a graceful leave (once removed), remaining watches and links are.
    * - `member_restart(nodeId, info: MemberRestartInfo)`: the node restarted
    *   with a new generation; its previous incarnation is treated as failed.
    */

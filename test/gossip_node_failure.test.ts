@@ -128,10 +128,11 @@ async function kill(node: Node): Promise<void> {
 
 // Heartbeat that never wins inside the test window.
 const SLOW_HEARTBEAT: Partial<HeartbeatConfig> = { intervalMs: 60_000, timeoutMs: 60_000 };
-// Heartbeat that detects a dead peer after ~3 × 150 ms.
+// Heartbeat that detects a dead peer after ~2 × 250 ms (well before a 1.5 s
+// gossip timeout), with a timeout loose enough not to misfire on a busy CI box.
 const FAST_HEARTBEAT: Partial<HeartbeatConfig> = {
-  intervalMs: 150,
-  timeoutMs: 100,
+  intervalMs: 250,
+  timeoutMs: 500,
   maxMissedHeartbeats: 2,
   staggerPings: false,
 };
@@ -144,7 +145,7 @@ describe("node failure detected by gossip or heartbeat delivers down / EXIT", ()
   afterEach(async () => {
     if (peer && !peerKilled) await peer.system.shutdown().catch(() => {});
     if (peer) await peer.cluster.stop().catch(() => {});
-    if (peer && !peerKilled) await peer.transport.disconnect().catch(() => {});
+    if (peer) await peer.transport.disconnect().catch(() => {});
     if (hub) {
       await hub.system.shutdown().catch(() => {});
       await hub.cluster.stop().catch(() => {});
@@ -224,7 +225,7 @@ describe("node failure detected by gossip or heartbeat delivers down / EXIT", ()
   }, 20_000);
 
   it("delivers once when both detectors fire", async () => {
-    const { watcher } = await setup({ failureTimeoutMs: 600, heartbeat: FAST_HEARTBEAT });
+    const { watcher } = await setup({ failureTimeoutMs: 1500, heartbeat: FAST_HEARTBEAT });
     const heartbeatFailed = vi.fn();
     const gossipLeave = vi.fn();
     (hub!.system as any).heartbeatManager.on("node_failed", heartbeatFailed);
@@ -233,21 +234,76 @@ describe("node failure detected by gossip or heartbeat delivers down / EXIT", ()
     await kill(peer!);
     peerKilled = true;
 
-    await expectOneDownAndExit(watcher, 8000);
-    // The gossip removal no longer silences the heartbeat or vice versa:
-    // at least one fired, and the outcome is still a single down / EXIT.
-    expect(heartbeatFailed.mock.calls.length + gossipLeave.mock.calls.length).toBeGreaterThan(0);
+    // Heartbeat first (~0.5 s), then the gossip timeout (~1.6 s).
+    await vi.waitFor(
+      () => {
+        expect(heartbeatFailed).toHaveBeenCalledTimes(1);
+        expect(gossipLeave).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 8000, interval: 50 },
+    );
+    await sleep(200);
+    expect(await watcher.call({ type: "downs" })).toBe(1);
+    expect(await watcher.call({ type: "exits" })).toBe(1);
+    expect(await watcher.call({ type: "reasons" })).toEqual(["killed", "killed"]);
   }, 20_000);
 
-  it("delivers down when the peer leaves the cluster gracefully", async () => {
-    const { watcher } = await setup({ failureTimeoutMs: 20_000, heartbeat: SLOW_HEARTBEAT });
+  it("closes remaining watches and links when the peer leaves without stopping its actors", async () => {
+    const { watcher } = await setup({ failureTimeoutMs: 1000, heartbeat: SLOW_HEARTBEAT });
 
-    // Leave without stopping actors first: no actor-level down is sent.
     await peer!.cluster.leave(1, 10);
 
-    await vi.waitFor(async () => expect(await watcher.call({ type: "downs" })).toBe(1), {
+    // Handled once the hub removes the leaving peer (after failureTimeoutMs).
+    await vi.waitFor(
+      async () => {
+        expect(await watcher.call({ type: "downs" })).toBe(1);
+        expect(await watcher.call({ type: "exits" })).toBe(1);
+      },
+      { timeout: 5000, interval: 50 },
+    );
+    expect(await watcher.call({ type: "reasons" })).toEqual(["normal", "normal"]);
+  }, 20_000);
+
+  it("reports a clean shutdown followed by a leave as a normal exit, once", async () => {
+    const { watcher } = await setup({ failureTimeoutMs: 1000, heartbeat: FAST_HEARTBEAT });
+    // A non-trapping actor linked to the peer's actor survives a normal exit.
+    class PlainLinker extends Actor {
+      handleCast(message: { target: ActorRef }): void {
+        this.link(message.target);
+      }
+      handleCall(): string {
+        return "alive";
+      }
+    }
+    const remoteTarget = hub!.system.getRef(
+      new ActorId("peer", [...(peer!.system as any).actors.keys()][0]),
+    );
+    const linker = hub!.system.spawn(PlainLinker);
+    linker.cast({ target: remoteTarget });
+    const linkersOf = () =>
+      [...((peer!.system as any).remoteLinkers as Map<string, Set<unknown>>).values()][0]?.size;
+    await vi.waitFor(() => expect(linkersOf()).toBe(2), {
+      timeout: 3000,
+      interval: 20,
+    });
+    const leaves = vi.fn();
+    hub!.cluster.on("member_leave", leaves);
+
+    // What System.shutdown() does: stop actors, then leave the cluster.
+    await peer!.system.shutdown();
+    await peer!.cluster.leave(1, 10);
+    peerKilled = true; // already shut down
+
+    // The peer's shutdown itself sends nothing to remote watchers/links; they
+    // are closed when the hub removes the leaving peer. Wait for that.
+    await vi.waitFor(() => expect(leaves.mock.calls.some(([, i]) => i?.removed)).toBe(true), {
       timeout: 5000,
       interval: 50,
     });
+    await sleep(200);
+    expect(await watcher.call({ type: "downs" })).toBe(1);
+    expect(await watcher.call({ type: "exits" })).toBe(1);
+    expect(await watcher.call({ type: "reasons" })).toEqual(["normal", "normal"]);
+    expect(await linker.call("ping")).toBe("alive");
   }, 20_000);
 });

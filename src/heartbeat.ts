@@ -159,6 +159,7 @@ export class HeartbeatManager extends EventEmitter {
       this.cluster.on("member_join", this.boundHandleMemberJoin);
       this.cluster.on("member_leave", this.boundHandleMemberLeave);
       this.cluster.on("member_restart", this.boundHandleMemberRestart);
+      this.cluster.on("member_update", this.boundHandleMemberJoin);
     }
 
     // Start the heartbeat loop
@@ -199,6 +200,7 @@ export class HeartbeatManager extends EventEmitter {
       this.cluster.removeListener("member_join", this.boundHandleMemberJoin);
       this.cluster.removeListener("member_leave", this.boundHandleMemberLeave);
       this.cluster.removeListener("member_restart", this.boundHandleMemberRestart);
+      this.cluster.removeListener("member_update", this.boundHandleMemberJoin);
     }
 
     // Clear peer states

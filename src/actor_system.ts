@@ -237,14 +237,30 @@ export class ActorSystem implements HealthCheckable {
   private readonly failedNodes = new Set<string>();
   private readonly onMemberLeave = (nodeId: string, info?: MemberLeaveInfo): void => {
     if (typeof nodeId !== "string" || nodeId === this.id) return;
-    this.log.warn(
-      info?.reason === "left" ? "Node left the cluster" : "Cluster detected node failure",
-      { nodeId, reason: info?.reason ?? "failed" },
-    );
+    if (info?.reason === "left") {
+      if (info.removed === false) {
+        // The node announced it is leaving and is still stopping its actors,
+        // which notify their watchers and links with the real reason. Act
+        // only once it is removed from membership.
+        this.log.info("Node is leaving the cluster", { nodeId });
+        return;
+      }
+      this.log.info("Node left the cluster", { nodeId });
+      this._handleNodeLoss(nodeId, "left");
+      return;
+    }
+    this.log.warn("Cluster detected node failure", { nodeId });
     this.handleNodeFailure(nodeId);
   };
   private readonly onMemberJoin = (nodeId: string): void => {
     if (typeof nodeId !== "string") return;
+    this.failedNodes.delete(nodeId);
+  };
+  // Membership shows the node is alive (e.g. its gossip heartbeat advanced),
+  // so an earlier failure report was false or is over: handle the next one.
+  private readonly onMemberUpdate = (nodeId: string): void => {
+    if (typeof nodeId !== "string" || !this.failedNodes.has(nodeId)) return;
+    this.log.info("Node reported failed is alive again", { nodeId });
     this.failedNodes.delete(nodeId);
   };
   private readonly onMemberRestart = (nodeId: string): void => {
@@ -326,6 +342,7 @@ export class ActorSystem implements HealthCheckable {
     if (cluster.on) {
       cluster.on("member_leave", this.onMemberLeave);
       cluster.on("member_join", this.onMemberJoin);
+      cluster.on("member_update", this.onMemberUpdate);
       cluster.on("member_restart", this.onMemberRestart);
     }
   }
@@ -453,6 +470,7 @@ export class ActorSystem implements HealthCheckable {
     if (this.cluster.removeListener) {
       this.cluster.removeListener("member_leave", this.onMemberLeave);
       this.cluster.removeListener("member_join", this.onMemberJoin);
+      this.cluster.removeListener("member_update", this.onMemberUpdate);
       this.cluster.removeListener("member_restart", this.onMemberRestart);
     }
 
@@ -4333,22 +4351,44 @@ export class ActorSystem implements HealthCheckable {
   /**
    * Called when a remote node has left the cluster (crashed or graceful shutdown).
    * Local watchers of actors on that node receive `down`, linked actors
-   * receive an exit signal, and remote children/orphans are handled. The node
-   * loss is reported with reason `{ type: "killed" }`.
+   * receive an exit signal, and remote children/orphans are handled. A node
+   * failure is reported with reason `{ type: "killed" }`.
    *
    * The system calls this itself for heartbeat failures and for the cluster's
-   * `member_leave` and `member_restart` events, so there is no need to wire it
-   * up. Repeated calls for the same node are ignored until the node rejoins
-   * (`member_join`) or restarts (`member_restart`).
+   * `member_leave` (failure) and `member_restart` events, so there is no need
+   * to wire it up. Repeated calls for the same node are ignored until the
+   * cluster reports it alive again (`member_join`, `member_update` or
+   * `member_restart`).
    *
    * @param deadNodeId The ID of the node that has left the cluster
    */
   handleNodeFailure(deadNodeId: string): void {
+    this._handleNodeLoss(deadNodeId, "failed");
+  }
+
+  /**
+   * Handles the loss of a node once per outage. For a failure, notifies
+   * watchers and links with reason `killed` and handles remote children and
+   * orphans. For a graceful leave, watches and links still open on that node
+   * are closed with reason `normal`; remote children are not treated as
+   * crashed.
+   */
+  private _handleNodeLoss(deadNodeId: string, kind: "failed" | "left"): void {
     if (this.failedNodes.has(deadNodeId)) {
-      this.log.debug("Node failure already handled", { deadNodeId });
+      this.log.debug("Node loss already handled", { deadNodeId });
       return;
     }
     this.failedNodes.add(deadNodeId);
+
+    if (kind === "left") {
+      // Reported as a normal exit: watchers learn the actors are gone, and
+      // linked actors are not crashed by a peer's clean shutdown.
+      this.log.info("Handling node leave", { deadNodeId });
+      this._handleNodeFailureForWatches(deadNodeId, { type: "normal" });
+      this._handleNodeFailureForLinks(deadNodeId, { type: "normal" });
+      return;
+    }
+
     this.log.info("Handling node failure", { deadNodeId });
 
     // Handle remote watches
@@ -4369,7 +4409,10 @@ export class ActorSystem implements HealthCheckable {
   /**
    * Handle node failure for remote watches.
    */
-  private _handleNodeFailureForWatches(deadNodeId: string): void {
+  private _handleNodeFailureForWatches(
+    deadNodeId: string,
+    reason: TerminationReason = { type: "killed" },
+  ): void {
     // Find all remote watches pointing to the dead node
     const watchesToNotify: RemoteWatchEntry[] = [];
 
@@ -4409,7 +4452,7 @@ export class ActorSystem implements HealthCheckable {
           type: "down",
           watchRef: entry.watchRef,
           actorRef: watchedActorRef,
-          reason: { type: "killed" }, // Node failure is treated as killed
+          reason, // killed for a node failure, normal for a graceful leave
         };
 
         // Deliver via handleInfo asynchronously
@@ -4448,7 +4491,10 @@ export class ActorSystem implements HealthCheckable {
   /**
    * Handle node failure for remote links.
    */
-  private _handleNodeFailureForLinks(deadNodeId: string): void {
+  private _handleNodeFailureForLinks(
+    deadNodeId: string,
+    reason: TerminationReason = { type: "killed" },
+  ): void {
     // Find all remote links pointing to the dead node
     const linksToNotify: RemoteLinkEntry[] = [];
 
@@ -4471,7 +4517,7 @@ export class ActorSystem implements HealthCheckable {
           type: "link:exit",
           linkRefId: entry.linkRef.id,
           exitedActorId: entry.remoteActorId,
-          reason: { type: "killed" }, // Node failure is treated as killed
+          reason, // killed for a node failure, normal for a graceful leave
         });
       }
     }
