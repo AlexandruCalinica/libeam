@@ -283,11 +283,13 @@ export class GossipProtocol extends EventEmitter {
 
       // Merge logic: higher heartbeat or generation wins
       if (incomingPeer.generation > localPeer.generation) {
-        // New generation (restart) always wins
+        // New generation (restart) always wins. The previous incarnation is
+        // gone, so tell listeners it restarted (its actors no longer exist).
         this.peers.set(incomingPeer.id, {
           ...incomingPeer,
           lastUpdated: Date.now(),
         });
+        this.emit("member_restart", incomingPeer, localPeer.generation);
         this.emit("member_update", incomingPeer);
       } else if (incomingPeer.generation === localPeer.generation) {
         if (incomingPeer.heartbeat > localPeer.heartbeat) {

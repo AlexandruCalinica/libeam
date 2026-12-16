@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.1
+
+### Fixes
+
+- **Node failures detected by gossip now notify watchers, links and remote
+  children.** Only the heartbeat detector was wired to the actor system's
+  node-failure handling. When the gossip failure timeout noticed a dead node
+  first, its `member_leave` also removed the node from heartbeat tracking, so
+  the failure was silently lost: watchers never got `down`, linked actors never
+  got an exit signal, and remote children were never restarted. Now every
+  detection reaches the same handling: a heartbeat failure, a gossip timeout,
+  a graceful leave, or a node restart with a new generation.
+- **Each outage is handled once.** If several detectors report the same node,
+  watchers get one `down` per watch and remote children are restarted once. A
+  node that rejoins or restarts is considered alive again, so a later failure is
+  handled again.
+- A node that **leaves gracefully** (`cluster.leave()`) now also triggers
+  `down` for watches on its actors that are still open. Normally its actors are
+  stopped first (`system.shutdown()`), which already sends `down` with the real
+  reason, so this only covers watches nothing else would close.
+- A node that **restarts quickly** (it reappears with a new generation before
+  the gossip failure timeout) now counts as the loss of its previous
+  incarnation. The heartbeat starts tracking it again, and the transport picks
+  up its address.
+
+Node loss is still reported with reason `{ type: "killed" }`, as before.
+
+### Additions
+
+- `DistributedCluster` `member_leave` events carry a second argument
+  `{ reason: "left" | "failed", generation }` (`MemberLeaveInfo`), and a new
+  `member_restart(nodeId, { generation, previousGeneration })` event
+  (`MemberRestartInfo`) is emitted. Existing listeners that take only the node id
+  are unaffected.
+
 ## 0.5.0
 
 ### Behaviour changes

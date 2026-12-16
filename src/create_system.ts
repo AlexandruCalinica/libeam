@@ -409,6 +409,14 @@ async function createDistributedSystem(config: DistributedConfig): Promise<Syste
     }
   });
 
+  // A restarted node may come back on a different address.
+  cluster.on("member_restart", (peerId: string) => {
+    const peer = cluster.getPeerState(peerId);
+    if (peer && peer.address) {
+      transport.updatePeers([[peerId, peer.address]]);
+    }
+  });
+
   await cluster.start();
 
   // 5. Setup registry sync for actor name resolution

@@ -305,6 +305,60 @@ describe("GossipProtocol", () => {
     await proto2.stop();
   });
 
+  it("emits member_restart (forwarded by DistributedCluster) when a peer returns with a new generation before timing out", async () => {
+    const commonOptions = {
+      gossipIntervalMs: 100,
+      cleanupIntervalMs: 200,
+      failureTimeoutMs: 5000,
+      gossipFanout: 1,
+    };
+
+    const udp1 = new MockGossipUDP({ address: "127.0.0.1", port: 6001 });
+    const proto1 = new GossipProtocol(node1Id, node1Rpc, node1Gossip, udp1 as any, {
+      ...commonOptions,
+      seedNodes: [node2Gossip],
+    });
+    const cluster1 = new DistributedCluster(proto1);
+    const restarts: any[][] = [];
+    const leaves: any[][] = [];
+    cluster1.on("member_restart", (...args) => restarts.push(args));
+    cluster1.on("member_leave", (...args) => leaves.push(args));
+
+    let proto2 = new GossipProtocol(node2Id, node2Rpc, node2Gossip,
+      new MockGossipUDP({ address: "127.0.0.1", port: 6002 }) as any,
+      { ...commonOptions, seedNodes: [node1Gossip] });
+
+    await proto1.start();
+    await proto2.start();
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(100);
+      await vi.runAllTicks();
+    }
+    const initialGeneration = proto1.getLivePeers().find((p) => p.id === node2Id)!.generation;
+
+    // Restart quickly: well within failureTimeoutMs, so no member_leave.
+    await proto2.stop();
+    vi.advanceTimersByTime(100);
+    proto2 = new GossipProtocol(node2Id, node2Rpc, node2Gossip,
+      new MockGossipUDP({ address: "127.0.0.1", port: 6002 }) as any,
+      { ...commonOptions, seedNodes: [node1Gossip] });
+    await proto2.start();
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(100);
+      await vi.runAllTicks();
+    }
+
+    expect(leaves).toHaveLength(0);
+    expect(restarts).toHaveLength(1);
+    const [nodeId, info] = restarts[0];
+    expect(nodeId).toBe(node2Id);
+    expect(info.previousGeneration).toBe(initialGeneration);
+    expect(info.generation).toBeGreaterThan(initialGeneration);
+
+    await proto1.stop();
+    await proto2.stop();
+  });
+
   it("should gracefully leave and notify peers", async () => {
     const commonOptions = {
       gossipIntervalMs: 100,

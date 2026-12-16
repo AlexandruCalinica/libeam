@@ -2,7 +2,7 @@
 
 import { EventEmitter } from "node:events";
 import { GossipProtocol, PeerState } from "./gossip_protocol.js";
-import { Cluster } from "./cluster.js";
+import { Cluster, MemberLeaveInfo, MemberRestartInfo } from "./cluster.js";
 import { HealthCheckable, ComponentHealth } from "./health.js";
 import { telemetry, TelemetryEvents } from "./telemetry.js";
 
@@ -27,9 +27,22 @@ export class DistributedCluster
       this.emit("member_join", peer.id);
       telemetry.execute(TelemetryEvents.cluster.join, {}, { peer_id: peer.id, node_id: this.nodeId });
     });
+    // member_leave keeps the node id as its first argument (existing
+    // listeners key on it) and adds why the node left as a second argument:
+    // "left" for a graceful leave, "failed" for a gossip failure timeout.
     this.gossipProtocol.on("member_leave", (peer: PeerState) => {
-      this.emit("member_leave", peer.id);
+      const info: MemberLeaveInfo = {
+        reason: peer.status === "leaving" ? "left" : "failed",
+        generation: peer.generation,
+      };
+      this.emit("member_leave", peer.id, info);
       telemetry.execute(TelemetryEvents.cluster.leave, {}, { peer_id: peer.id, node_id: this.nodeId });
+    });
+    // A known node came back with a new generation: it restarted, and its
+    // previous incarnation (with all its actors) is gone.
+    this.gossipProtocol.on("member_restart", (peer: PeerState, previousGeneration: number) => {
+      const info: MemberRestartInfo = { generation: peer.generation, previousGeneration };
+      this.emit("member_restart", peer.id, info);
     });
     this.gossipProtocol.on("member_update", (peer: PeerState) => {
       // Potentially emit member_update or just ignore if ActorSystem doesn't need it

@@ -36,7 +36,7 @@ import { Supervisor, SupervisionOptions } from "./supervisor.js";
 import { ChildSupervisor } from "./child_supervisor.js";
 import { Transport } from "./transport.js";
 import { Registry } from "./registry.js";
-import { Cluster } from "./cluster.js";
+import { Cluster, MemberLeaveInfo } from "./cluster.js";
 import { PlacementEngine, PlacementStrategy } from "./placement.js";
 import { Logger, createLogger } from "./logger.js";
 import {
@@ -228,6 +228,33 @@ export class ActorSystem implements HealthCheckable {
   private readonly remoteWatchers = new Map<string, Set<RemoteWatcherInfo>>();
   /** Map from watchRefId to RemoteWatchEntry (local actor watching remote actor) */
   private readonly remoteWatches = new Map<string, RemoteWatchEntry>();
+  /**
+   * Nodes whose failure has already been handled in the current outage. A
+   * node can be reported more than once (heartbeat and gossip, or a graceful
+   * leave followed by the gossip timeout); it is handled once, until it
+   * rejoins or restarts.
+   */
+  private readonly failedNodes = new Set<string>();
+  private readonly onMemberLeave = (nodeId: string, info?: MemberLeaveInfo): void => {
+    if (typeof nodeId !== "string" || nodeId === this.id) return;
+    this.log.warn(
+      info?.reason === "left" ? "Node left the cluster" : "Cluster detected node failure",
+      { nodeId, reason: info?.reason ?? "failed" },
+    );
+    this.handleNodeFailure(nodeId);
+  };
+  private readonly onMemberJoin = (nodeId: string): void => {
+    if (typeof nodeId !== "string") return;
+    this.failedNodes.delete(nodeId);
+  };
+  private readonly onMemberRestart = (nodeId: string): void => {
+    if (typeof nodeId !== "string" || nodeId === this.id) return;
+    // The previous incarnation is gone; handle its loss unless already done,
+    // then treat the node as alive again.
+    this.log.warn("Node restarted with a new generation", { nodeId });
+    this.handleNodeFailure(nodeId);
+    this.failedNodes.delete(nodeId);
+  };
   /** Map from local actor ID to set of remote linkers (remote actors linked to this local actor) */
   private readonly remoteLinkers = new Map<string, Set<RemoteLinkerInfo>>();
   /** Map from linkRefId to RemoteLinkEntry (local actor linked to remote actor) */
@@ -289,11 +316,18 @@ export class ActorSystem implements HealthCheckable {
     this.processGroups = processGroups;
     this.defaultMailboxConfig = defaultMailboxConfig ?? {};
 
-    // Wire up heartbeat failure detection
+    // Wire up failure detection. Both detectors (heartbeat and cluster
+    // membership, e.g. gossip) funnel into handleNodeFailure, which handles
+    // each outage once whichever detector fires first.
     this.heartbeatManager.on("node_failed", (nodeId: string) => {
       this.log.warn("Heartbeat detected node failure", { nodeId });
       this.handleNodeFailure(nodeId);
     });
+    if (cluster.on) {
+      cluster.on("member_leave", this.onMemberLeave);
+      cluster.on("member_join", this.onMemberJoin);
+      cluster.on("member_restart", this.onMemberRestart);
+    }
   }
 
   async start(): Promise<void> {
@@ -414,8 +448,13 @@ export class ActorSystem implements HealthCheckable {
     const shutdownStart = performance.now();
     const shutdownActorCount = this.actors.size;
 
-    // Stop heartbeat manager first to prevent false failure detection during shutdown
+    // Stop failure detection first to prevent false failure handling during shutdown
     await this.heartbeatManager.stop();
+    if (this.cluster.removeListener) {
+      this.cluster.removeListener("member_leave", this.onMemberLeave);
+      this.cluster.removeListener("member_join", this.onMemberJoin);
+      this.cluster.removeListener("member_restart", this.onMemberRestart);
+    }
 
     // Wait for mailboxes to drain (with timeout)
     if (drainMailboxes) {
@@ -4293,16 +4332,23 @@ export class ActorSystem implements HealthCheckable {
 
   /**
    * Called when a remote node has left the cluster (crashed or graceful shutdown).
-   * Notifies all local actors that were watching actors on the dead node.
+   * Local watchers of actors on that node receive `down`, linked actors
+   * receive an exit signal, and remote children/orphans are handled. The node
+   * loss is reported with reason `{ type: "killed" }`.
    *
-   * This should be wired up to the membership layer's 'member_leave' event:
-   * ```typescript
-   * membership.on('member_leave', (nodeId) => system.handleNodeFailure(nodeId));
-   * ```
+   * The system calls this itself for heartbeat failures and for the cluster's
+   * `member_leave` and `member_restart` events, so there is no need to wire it
+   * up. Repeated calls for the same node are ignored until the node rejoins
+   * (`member_join`) or restarts (`member_restart`).
    *
    * @param deadNodeId The ID of the node that has left the cluster
    */
   handleNodeFailure(deadNodeId: string): void {
+    if (this.failedNodes.has(deadNodeId)) {
+      this.log.debug("Node failure already handled", { deadNodeId });
+      return;
+    }
+    this.failedNodes.add(deadNodeId);
     this.log.info("Handling node failure", { deadNodeId });
 
     // Handle remote watches
