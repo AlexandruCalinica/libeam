@@ -7,9 +7,10 @@
 
 import { describe, it, expect, afterEach, vi } from "vitest";
 import * as net from "net";
+import * as dgram from "dgram";
 import { Actor, createSystem, System } from "../src";
 
-function isFree(port: number): Promise<boolean> {
+function isFreeTcp(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const server = net.createServer();
     server.once("error", () => resolve(false));
@@ -17,11 +18,28 @@ function isFree(port: number): Promise<boolean> {
   });
 }
 
-/** A base port with base, base+1 and base+2 free (createSystem's `port` layout). */
+function isFreeUdp(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket("udp4");
+    socket.once("error", () => resolve(false));
+    socket.bind(port, "127.0.0.1", () => socket.close(() => resolve(true)));
+  });
+}
+
+/**
+ * A base port with rpc (base), pub (base+1) and gossip (base+2, UDP) free:
+ * createSystem's single-`port` layout. Chosen below Linux's default
+ * ephemeral range (32768+) so it can't collide with port-0 allocations made
+ * by other tests running in parallel.
+ */
 async function freePortRange(): Promise<number> {
   for (let i = 0; i < 50; i++) {
-    const base = 20_000 + Math.floor(Math.random() * 30_000);
-    if ((await isFree(base)) && (await isFree(base + 1)) && (await isFree(base + 2))) {
+    const base = 20_000 + Math.floor(Math.random() * 12_000);
+    if (
+      (await isFreeTcp(base)) &&
+      (await isFreeTcp(base + 1)) &&
+      (await isFreeUdp(base + 2))
+    ) {
       return base;
     }
   }

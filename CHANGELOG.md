@@ -29,7 +29,11 @@
 ### Compatibility
 
 - Process groups publish a new `{ type: "sync", nodeId }` message on
-  `pg:updates`. Nodes on older versions ignore it.
+  `pg:updates`. Nodes on older versions ignore it. In a mixed cluster, when a
+  node on 0.5.2 or older restarts, a 0.5.3 node drops that node's old members
+  but gets no answer to its sync request. Group members the restarted node
+  published before the 0.5.3 node noticed the restart stay missing until the
+  restarted node republishes them, for example when it sees a node join.
 
 ## 0.5.2
 
