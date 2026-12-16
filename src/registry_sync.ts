@@ -2,7 +2,7 @@
 
 import { EventEmitter } from "node:events";
 import { Transport } from "./transport.js";
-import { Cluster } from "./cluster.js";
+import { Cluster, MemberRestartInfo } from "./cluster.js";
 import { VectorClock } from "./vector_clock.js";
 import { Registry, ActorLocation } from "./registry.js";
 
@@ -35,6 +35,7 @@ export interface RegistryUpdate {
 export class RegistrySync extends EventEmitter implements Registry {
   private localClock: VectorClock;
   private registrations = new Map<string, ActorRegistration>();
+  private resyncTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(
     private nodeId: string,
@@ -48,6 +49,7 @@ export class RegistrySync extends EventEmitter implements Registry {
     if (membership.on) {
       membership.on("member_join", this.handlePeerJoin.bind(this));
       membership.on("member_leave", this.handlePeerLeave.bind(this));
+      membership.on("member_restart", this.handlePeerRestart.bind(this));
     }
   }
 
@@ -64,6 +66,8 @@ export class RegistrySync extends EventEmitter implements Registry {
 
   async disconnect(): Promise<void> {
     // Transport will handle unsubscribing when disconnected
+    for (const timer of this.resyncTimers) clearTimeout(timer);
+    this.resyncTimers.clear();
     this.registrations.clear();
   }
 
@@ -199,6 +203,19 @@ export class RegistrySync extends EventEmitter implements Registry {
       return;
     }
 
+    // Same owning node: its registration timestamps are ordered by that
+    // node's clock, while its vector-clock counter restarts from zero when
+    // the node restarts. A newer registration from the same node wins.
+    if (
+      registration.nodeId === existing.nodeId &&
+      registration.generation > existing.generation
+    ) {
+      this.registrations.set(registration.name, registration);
+      this.localClock.merge(registration.vectorClock);
+      this.emit("actor_updated", registration);
+      return;
+    }
+
     // Conflict resolution using vector clocks
     const cmp = registration.vectorClock.compare(existing.vectorClock);
 
@@ -243,6 +260,23 @@ export class RegistrySync extends EventEmitter implements Registry {
     this.syncPeers();
   }
 
+  /**
+   * A peer restarted (new gossip generation) without leaving. Drop the names
+   * its previous incarnation registered and send our state to the new one,
+   * which starts with an empty registry.
+   */
+  private handlePeerRestart(nodeId: string, info?: MemberRestartInfo): void {
+    for (const [name, reg] of Array.from(this.registrations.entries())) {
+      if (reg.nodeId !== nodeId) continue;
+      // Registrations the new incarnation already sent are newer than its
+      // generation (both are timestamps from that node's clock): keep them.
+      if (info && reg.generation >= info.generation) continue;
+      this.registrations.delete(name);
+      this.emit("actor_unregistered", name);
+    }
+    this.handlePeerJoin(nodeId);
+  }
+
   private handlePeerJoin(nodeId: string): void {
     this.syncPeers();
 
@@ -251,8 +285,17 @@ export class RegistrySync extends EventEmitter implements Registry {
     // are asynchronous — the TCP handshake may not be complete when
     // syncPeers() returns, so initial publishes can be lost.
     this.republishAll();
-    setTimeout(() => this.republishAll(), 500);
-    setTimeout(() => this.republishAll(), 2000);
+    this.scheduleResync(500);
+    this.scheduleResync(2000);
+  }
+
+  private scheduleResync(delayMs: number): void {
+    const timer = setTimeout(() => {
+      this.resyncTimers.delete(timer);
+      this.republishAll();
+    }, delayMs);
+    timer.unref?.();
+    this.resyncTimers.add(timer);
   }
 
    private syncPeers(): void {

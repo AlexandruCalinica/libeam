@@ -14,9 +14,16 @@ interface ProcessGroupUpdate {
   member: GroupMember;
 }
 
+/** Asks `nodeId` to re-send its own group members (sent after it restarts). */
+interface ProcessGroupSyncRequest {
+  type: "sync";
+  nodeId: string;
+}
+
 export class ProcessGroupManager {
   private readonly groups = new Map<string, Map<string, GroupMember>>();
   private readonly log: Logger;
+  private readonly resyncTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(
     private readonly nodeId: string,
@@ -28,6 +35,7 @@ export class ProcessGroupManager {
     if (cluster.on) {
       cluster.on("member_leave", this.handlePeerLeave.bind(this));
       cluster.on("member_join", this.handlePeerJoin.bind(this));
+      cluster.on("member_restart", this.handlePeerRestart.bind(this));
     }
   }
 
@@ -36,6 +44,8 @@ export class ProcessGroupManager {
   }
 
   async disconnect(): Promise<void> {
+    for (const timer of this.resyncTimers) clearTimeout(timer);
+    this.resyncTimers.clear();
     this.groups.clear();
   }
 
@@ -105,6 +115,12 @@ export class ProcessGroupManager {
   }
 
   private handleUpdate(message: any): void {
+    if (message?.type === "sync") {
+      const request = message as ProcessGroupSyncRequest;
+      if (request.nodeId === this.nodeId) this.republishLocal();
+      return;
+    }
+
     const update = message as ProcessGroupUpdate;
 
     if (update.type === "join") {
@@ -134,6 +150,34 @@ export class ProcessGroupManager {
     }
   }
 
+  /**
+   * A peer restarted (new gossip generation) without leaving. Its previous
+   * incarnation's members are gone, and the new incarnation starts with no
+   * view of the groups. Drop its old members, send ours, and ask it to send
+   * its own (it may already have published some before we dropped them).
+   * Repeated after delays because PUB/SUB connections are set up
+   * asynchronously and early publishes can be lost.
+   */
+  private handlePeerRestart(nodeId: string): void {
+    this.handlePeerLeave(nodeId);
+    const resync = () => {
+      this.republishLocal();
+      this.transport.publish("pg:updates", {
+        type: "sync",
+        nodeId,
+      } satisfies ProcessGroupSyncRequest);
+    };
+    resync();
+    for (const delayMs of [500, 2000]) {
+      const timer = setTimeout(() => {
+        this.resyncTimers.delete(timer);
+        resync();
+      }, delayMs);
+      timer.unref?.();
+      this.resyncTimers.add(timer);
+    }
+  }
+
   private handlePeerLeave(nodeId: string): void {
     for (const [group, members] of this.groups) {
       const toRemove: string[] = [];
@@ -153,6 +197,11 @@ export class ProcessGroupManager {
   }
 
   private handlePeerJoin(_nodeId: string): void {
+    this.republishLocal();
+  }
+
+  /** Re-sends a join for every local member of every group. */
+  private republishLocal(): void {
     for (const [group, members] of this.groups) {
       for (const member of members.values()) {
         if (member.nodeId === this.nodeId) {

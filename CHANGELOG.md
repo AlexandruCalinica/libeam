@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.3
+
+### Fixes
+
+- **Names and process groups are correct after a quick node restart.** When a
+  node crashed and came back before the gossip failure timeout, the other nodes
+  only saw a new gossip generation: no leave, no join. Before this release:
+  - they kept the old incarnation's names and group members, so calls by name
+    and group broadcasts went to actors that no longer existed;
+  - the restarted node's re-registration of a name was often ignored, because
+    its registry clock starts again from zero and looked older than the stale
+    entry;
+  - the restarted node never received the names and group members the other
+    nodes already had.
+
+  Now, on `member_restart`:
+  - the registry drops names the node registered before its restart (names it
+    has already registered again are kept) and re-sends its own names;
+  - process groups drop the node's old members, re-send their own, and ask the
+    restarted node to re-send its members;
+  - a newer registration of a name from the node that owns it wins, whatever
+    the registry clock says.
+
+  Re-sends are repeated after 500 ms and 2 s, as when a node joins, because the
+  first publishes on a new PUB/SUB connection can be lost.
+
+### Compatibility
+
+- Process groups publish a new `{ type: "sync", nodeId }` message on
+  `pg:updates`. Nodes on older versions ignore it.
+
 ## 0.5.2
 
 ### Fixes
