@@ -20,10 +20,13 @@
   time left before the deadline. Any actor that has not stopped by then (for
   example, its `terminate()` hangs) is force-cleaned: its timers are cancelled
   and its watchers and links notified before it is removed.
-- **ZeroMQ: queued sends get a chance to flush on disconnect.** Outgoing dealer
-  sockets now close with a 500 ms linger instead of 0, so the final `down` and
-  exit messages sent during shutdown are not dropped. Bound sockets still close
-  with linger 0, so ports are released immediately.
+- **ZeroMQ: pending sends get up to 500 ms to flush on disconnect.**
+  `disconnect()` first waits (at most 500 ms) for sends that have not yet been
+  handed to a socket, such as the `down` and exit messages sent during
+  shutdown, and outgoing dealer sockets now close with a 500 ms linger instead
+  of 0. Disconnect can therefore take up to about that long when a peer is
+  unreachable. Bound sockets still close with linger 0, so ports are released
+  immediately.
 
 ### Behavior change
 

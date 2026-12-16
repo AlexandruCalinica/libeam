@@ -220,6 +220,7 @@ describe("ActorSystem.shutdown runs stop() cleanup", () => {
     // node2 stops answering requests (as if unreachable).
     const transport2 = (node2 as any).transport as InMemoryTransport;
     (transport2 as any).requestHandler = () => new Promise(() => {});
+    const request = vi.spyOn((node1 as any).transport as InMemoryTransport, "request");
 
     const start = performance.now();
     await node1.shutdown({ timeout: 300 });
@@ -227,5 +228,9 @@ describe("ActorSystem.shutdown runs stop() cleanup", () => {
 
     expect(elapsed).toBeLessThan(1500);
     expect((node1 as any).actors.size).toBe(0);
+    // The stop request was sent, with the remaining shutdown time as timeout.
+    const stopCall = request.mock.calls.find(([, msg]) => msg?.type === "child:stop");
+    expect(stopCall).toBeDefined();
+    expect(stopCall![2]).toBeLessThanOrEqual(300);
   });
 });

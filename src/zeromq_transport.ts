@@ -4,7 +4,10 @@ import { v4 as uuidv4 } from "uuid";
 import { createLogger, Logger } from "./logger.js";
 import { PeerNotFoundError, TimeoutError, TransportError } from "./errors.js";
 
-/** How long a closing dealer keeps trying to deliver queued messages. */
+/**
+ * On disconnect: how long to wait for in-flight sends to reach their dealer,
+ * and how long a closing dealer keeps trying to deliver what it holds.
+ */
 const DEALER_CLOSE_LINGER_MS = 500;
 
 interface PendingRequest {
@@ -46,6 +49,8 @@ export class ZeroMQTransport implements Transport {
   private subSocket?: zmq.Subscriber;
 
   private dealerConnections = new Map<string, DealerConnection>();
+  /** Sends not yet handed to a dealer socket (flushed on disconnect). */
+  private inFlightSends = new Set<Promise<void>>();
   private pendingRequests = new Map<string, PendingRequest>();
   private subscriptions = new Map<string, MessageHandler[]>();
   private peerAddresses = new Map<string, { rpc: string; pub: string }>();
@@ -145,6 +150,20 @@ export class ZeroMQTransport implements Transport {
   }
 
   async disconnect(): Promise<void> {
+    // Give sends that were started but not yet handed to a dealer (e.g.
+    // fire-and-forget down/EXIT notifications from a shutdown) a bounded
+    // chance to complete before the sockets close.
+    if (this.inFlightSends.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(this.inFlightSends),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, DEALER_CLOSE_LINGER_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
+
     for (const [, pending] of this.pendingRequests.entries()) {
       clearTimeout(pending.timer);
       pending.reject(new Error("Transport disconnected"));
@@ -246,7 +265,13 @@ export class ZeroMQTransport implements Transport {
     const envelope = { type: "message", payload: message };
     const serializedEnvelope = JSON.stringify(envelope);
 
-    await this.sendMessage(nodeId, connection, serializedEnvelope);
+    const sending = this.sendMessage(nodeId, connection, serializedEnvelope);
+    this.inFlightSends.add(sending);
+    try {
+      await sending;
+    } finally {
+      this.inFlightSends.delete(sending);
+    }
   }
 
   async publish(topic: string, message: any): Promise<void> {
