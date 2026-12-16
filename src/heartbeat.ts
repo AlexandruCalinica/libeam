@@ -2,7 +2,7 @@
 
 import { EventEmitter } from "node:events";
 import { Transport } from "./transport.js";
-import { Cluster, ClusterPeer } from "./cluster.js";
+import { Cluster, ClusterPeer, MemberLeaveInfo } from "./cluster.js";
 import { createLogger, Logger } from "./logger.js";
 
 /**
@@ -99,7 +99,8 @@ export class HeartbeatManager extends EventEmitter {
 
   // Bound event handlers for proper removal
   private readonly boundHandleMemberJoin: (peer: string | ClusterPeer) => void;
-  private readonly boundHandleMemberLeave: (peer: string | ClusterPeer) => void;
+  private readonly boundHandleMemberLeave: (peer: string | ClusterPeer, info?: MemberLeaveInfo) => void;
+  private readonly boundHandleMemberRestart: (peer: string | ClusterPeer) => void;
 
   constructor(
     nodeId: string,
@@ -117,6 +118,7 @@ export class HeartbeatManager extends EventEmitter {
     // Bind event handlers once for proper removal
     this.boundHandleMemberJoin = this.handleMemberJoin.bind(this);
     this.boundHandleMemberLeave = this.handleMemberLeave.bind(this);
+    this.boundHandleMemberRestart = this.handleMemberRestart.bind(this);
   }
 
   /**
@@ -156,6 +158,8 @@ export class HeartbeatManager extends EventEmitter {
     if (this.cluster.on) {
       this.cluster.on("member_join", this.boundHandleMemberJoin);
       this.cluster.on("member_leave", this.boundHandleMemberLeave);
+      this.cluster.on("member_restart", this.boundHandleMemberRestart);
+      this.cluster.on("member_update", this.boundHandleMemberJoin);
     }
 
     // Start the heartbeat loop
@@ -195,6 +199,8 @@ export class HeartbeatManager extends EventEmitter {
     if (this.cluster.removeListener) {
       this.cluster.removeListener("member_join", this.boundHandleMemberJoin);
       this.cluster.removeListener("member_leave", this.boundHandleMemberLeave);
+      this.cluster.removeListener("member_restart", this.boundHandleMemberRestart);
+      this.cluster.removeListener("member_update", this.boundHandleMemberJoin);
     }
 
     // Clear peer states
@@ -281,28 +287,42 @@ export class HeartbeatManager extends EventEmitter {
 
   /**
    * Handle cluster member leave event.
-   * Event may emit either a string nodeId or an object with { id: string, status?: string }.
+   * The first argument is a node id (or an object with { id, status? }); an
+   * optional second argument says whether the node left gracefully.
+   *
+   * The peer is no longer pinged either way. Reporting the failure is not the
+   * heartbeat's job here: the ActorSystem listens to member_leave itself and
+   * runs its node-failure handling for gossip-detected failures.
    */
-  private handleMemberLeave(peer: string | ClusterPeer): void {
+  private handleMemberLeave(peer: string | ClusterPeer, info?: MemberLeaveInfo): void {
     const nodeId = typeof peer === "string" ? peer : peer.id;
     const status = typeof peer === "string" ? undefined : peer.status;
+    const graceful = status === "leaving" || info?.reason === "left";
 
     const state = this.peerStates.get(nodeId);
     if (!state) {
       return;
     }
 
-    if (status === "leaving") {
-      // Graceful leave - mark as leaving and remove without failure event
+    if (graceful) {
       this.log.debug("Peer gracefully leaving", { nodeId });
       state.isLeaving = true;
-      this.removePeer(nodeId);
     } else {
-      // Failure detected by gossip - just remove from tracking
-      // (gossip already detected the failure, no need to emit again)
       this.log.debug("Peer failed (detected by gossip)", { nodeId });
-      this.removePeer(nodeId);
     }
+    this.removePeer(nodeId);
+  }
+
+  /**
+   * Handle cluster member restart event: the node came back with a new
+   * generation. Track it again from a clean state (it may have been dropped
+   * after missed heartbeats while it was down).
+   */
+  private handleMemberRestart(peer: string | ClusterPeer): void {
+    const nodeId = typeof peer === "string" ? peer : peer.id;
+    if (nodeId === this.nodeId) return;
+    this.removePeer(nodeId);
+    this.addPeer(nodeId);
   }
 
   /**

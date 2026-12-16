@@ -709,6 +709,14 @@ class WorkerSupervisor extends Actor {
 - One-shot notification: You receive exactly one `DownMessage` when the watched actor terminates
 - Auto-cleanup: The watch is automatically removed after the DOWN message is delivered
 - Works across nodes: Can watch actors on remote nodes
+- Node loss: if the watched actor's node crashes or restarts with a new generation, you receive
+  `down` with reason `{ type: "killed" }` (Erlang reports this as `noconnection`). This happens
+  whichever failure detector notices first (the heartbeat or the gossip failure timeout), and only
+  once per watch. Linked actors receive an exit signal with the same reason, and remote children
+  are handled as crashed.
+- Graceful leave: if the node shuts down cleanly or calls `leave()`, remaining watches and links
+  to its actors are closed with reason `{ type: "normal" }` once the cluster removes the node
+  (after the gossip failure timeout). Linked actors are not crashed by this.
 
 See `examples/high-level/watching.ts` and `examples/low-level/actor_watching.ts` for more examples.
 
@@ -1443,8 +1451,24 @@ Implement for custom cluster membership:
 interface Cluster {
   readonly nodeId: string;
   getMembers(): string[];
+  // Optional: membership events the ActorSystem listens to
+  on?(event: string, listener: (...args: any[]) => void): this;
+  removeListener?(event: string, listener: (...args: any[]) => void): this;
 }
 ```
+
+If your cluster emits membership events, the ActorSystem uses them for failure handling:
+
+- `member_leave(nodeId, info?)`: the node failed (`info.reason: "failed"`, or no `info`) and
+  watchers, links and remote children on it are notified with reason `killed`. Or the node left
+  (`info.reason: "left"`), and once it is removed (`info.removed !== false`) its remaining watches
+  and links are closed with reason `normal`.
+- `member_join(nodeId)` / `member_update(nodeId)`: the node is (back) in the cluster and alive.
+- `member_restart(nodeId, info)`: the node came back with a new generation, so its previous
+  incarnation (and all its actors) is treated as lost.
+
+You don't need to call `system.handleNodeFailure()` yourself. Repeated reports of the same outage
+are ignored until the cluster reports the node alive again.
 
 ### Transport Interface
 

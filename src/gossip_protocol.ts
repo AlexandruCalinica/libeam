@@ -283,11 +283,13 @@ export class GossipProtocol extends EventEmitter {
 
       // Merge logic: higher heartbeat or generation wins
       if (incomingPeer.generation > localPeer.generation) {
-        // New generation (restart) always wins
+        // New generation (restart) always wins. The previous incarnation is
+        // gone, so tell listeners it restarted (its actors no longer exist).
         this.peers.set(incomingPeer.id, {
           ...incomingPeer,
           lastUpdated: Date.now(),
         });
+        this.emit("member_restart", incomingPeer, localPeer.generation);
         this.emit("member_update", incomingPeer);
       } else if (incomingPeer.generation === localPeer.generation) {
         if (incomingPeer.heartbeat > localPeer.heartbeat) {
@@ -300,9 +302,10 @@ export class GossipProtocol extends EventEmitter {
             lastUpdated: Date.now(),
           });
 
-          // Emit member_leave if peer transitioned to leaving
+          // Emit member_leave if peer transitioned to leaving. It stays in
+          // the peer table until failureDetectionLoop removes it.
           if (wasAlive && isNowLeaving) {
-            this.emit("member_leave", incomingPeer);
+            this.emit("member_leave", incomingPeer, false);
           } else {
             this.emit("member_update", incomingPeer);
           }
@@ -317,9 +320,9 @@ export class GossipProtocol extends EventEmitter {
       if (id === this.self.id) continue; // Don't check self
 
       if (now - peer.lastUpdated > this.options.failureTimeoutMs) {
-        // Peer is considered dead
+        // Peer is considered dead (or, if it was leaving, now gone)
         this.peers.delete(id);
-        this.emit("member_leave", peer);
+        this.emit("member_leave", peer, true);
       }
     }
   }

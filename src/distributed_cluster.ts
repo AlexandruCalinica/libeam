@@ -2,7 +2,7 @@
 
 import { EventEmitter } from "node:events";
 import { GossipProtocol, PeerState } from "./gossip_protocol.js";
-import { Cluster } from "./cluster.js";
+import { Cluster, MemberLeaveInfo, MemberRestartInfo } from "./cluster.js";
 import { HealthCheckable, ComponentHealth } from "./health.js";
 import { telemetry, TelemetryEvents } from "./telemetry.js";
 
@@ -27,12 +27,31 @@ export class DistributedCluster
       this.emit("member_join", peer.id);
       telemetry.execute(TelemetryEvents.cluster.join, {}, { peer_id: peer.id, node_id: this.nodeId });
     });
-    this.gossipProtocol.on("member_leave", (peer: PeerState) => {
-      this.emit("member_leave", peer.id);
+    // member_leave keeps the node id as its first argument (existing
+    // listeners key on it) and adds details as a second argument: "left" for a
+    // graceful leave, "failed" for a gossip failure timeout, and whether the
+    // node has been removed from membership yet. A graceful leave is reported
+    // twice: when the node announces it (removed: false) and when it is
+    // removed after the failure timeout (removed: true).
+    this.gossipProtocol.on("member_leave", (peer: PeerState, removed?: boolean) => {
+      const info: MemberLeaveInfo = {
+        reason: peer.status === "leaving" ? "left" : "failed",
+        generation: peer.generation,
+        removed: removed !== false,
+      };
+      this.emit("member_leave", peer.id, info);
       telemetry.execute(TelemetryEvents.cluster.leave, {}, { peer_id: peer.id, node_id: this.nodeId });
     });
+    // A known node came back with a new generation: it restarted, and its
+    // previous incarnation (with all its actors) is gone.
+    this.gossipProtocol.on("member_restart", (peer: PeerState, previousGeneration: number) => {
+      const info: MemberRestartInfo = { generation: peer.generation, previousGeneration };
+      this.emit("member_restart", peer.id, info);
+    });
+    // The node's gossip heartbeat advanced: it is alive. Lets the actor system
+    // and heartbeat recover from a false failure report.
     this.gossipProtocol.on("member_update", (peer: PeerState) => {
-      // Potentially emit member_update or just ignore if ActorSystem doesn't need it
+      if (peer.status !== "leaving") this.emit("member_update", peer.id);
     });
   }
 
