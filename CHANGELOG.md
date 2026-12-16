@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.5.2
+
+### Fixes
+
+- **A clean `system.shutdown()` now runs the same cleanup as `stop()`.** Before
+  this release, shutdown called `terminate()` on each actor directly and skipped
+  the rest of the stop path. Now root actors are stopped through `stop()`, so:
+  - watchers and linked actors, on this node and on other nodes, receive `down`
+    and an exit signal with reason `{ type: "normal" }` right away, instead of
+    after the gossip failure timeout (or never, without a cluster leave). Other
+    nodes no longer keep stale watch and link entries;
+  - `sendAfter` / `sendInterval` timers and idle timeouts are cancelled. A
+    leftover `sendInterval` used to keep the Node.js process alive after
+    shutdown;
+  - children are stopped before their parents, and remote children are stopped
+    on their nodes.
+- **Shutdown stays bounded by `timeout`.** Remote-child stop requests use the
+  time left before the deadline. Any actor that has not stopped by then (for
+  example, its `terminate()` hangs) is force-cleaned: its timers are cancelled
+  and its watchers and links notified before it is removed.
+- **ZeroMQ: pending sends get up to 500 ms to flush on disconnect.**
+  `disconnect()` first waits (at most 500 ms) for sends that have not yet been
+  handed to a socket, such as the `down` and exit messages sent during
+  shutdown, and outgoing dealer sockets now close with a 500 ms linger instead
+  of 0. Disconnect can therefore take up to about that long when a peer is
+  unreachable. Bound sockets still close with linger 0, so ports are released
+  immediately.
+
+### Behavior change
+
+- Local watchers now also receive `down` (reason `normal`) for actors stopped
+  during shutdown, if they are still running when the notification arrives.
+
 ## 0.5.1
 
 ### Fixes

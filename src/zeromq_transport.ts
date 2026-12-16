@@ -4,6 +4,12 @@ import { v4 as uuidv4 } from "uuid";
 import { createLogger, Logger } from "./logger.js";
 import { PeerNotFoundError, TimeoutError, TransportError } from "./errors.js";
 
+/**
+ * On disconnect: how long to wait for in-flight sends to reach their dealer,
+ * and how long a closing dealer keeps trying to deliver what it holds.
+ */
+const DEALER_CLOSE_LINGER_MS = 500;
+
 interface PendingRequest {
   resolve: (value: any) => void;
   reject: (error: Error) => void;
@@ -43,6 +49,8 @@ export class ZeroMQTransport implements Transport {
   private subSocket?: zmq.Subscriber;
 
   private dealerConnections = new Map<string, DealerConnection>();
+  /** Sends not yet handed to a dealer socket (flushed on disconnect). */
+  private inFlightSends = new Set<Promise<void>>();
   private pendingRequests = new Map<string, PendingRequest>();
   private subscriptions = new Map<string, MessageHandler[]>();
   private peerAddresses = new Map<string, { rpc: string; pub: string }>();
@@ -142,15 +150,29 @@ export class ZeroMQTransport implements Transport {
   }
 
   async disconnect(): Promise<void> {
+    // Give sends that were started but not yet handed to a dealer (e.g.
+    // fire-and-forget down/EXIT notifications from a shutdown) a bounded
+    // chance to complete before the sockets close.
+    if (this.inFlightSends.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(this.inFlightSends),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, DEALER_CLOSE_LINGER_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
+
     for (const [, pending] of this.pendingRequests.entries()) {
       clearTimeout(pending.timer);
       pending.reject(new Error("Transport disconnected"));
     }
     this.pendingRequests.clear();
 
-    // Set linger to 0 so sockets close immediately without waiting
-    // for pending messages. This is critical for test cleanup to avoid
-    // port contention between sequential cluster instances.
+    // Bound sockets close with linger 0 so their ports are released
+    // immediately. This is critical for test cleanup to avoid port
+    // contention between sequential cluster instances.
     if (this.rpcSocket) {
       this.rpcSocket.linger = 0;
       this.rpcSocket.close();
@@ -164,8 +186,12 @@ export class ZeroMQTransport implements Transport {
       this.subSocket.close();
     }
 
+    // Outgoing dealers get a short linger so the last messages queued before
+    // disconnect (e.g. down/EXIT notifications sent during shutdown) are
+    // flushed. Dealers do not bind ports, so this cannot cause port
+    // contention; the linger only bounds how long delivery is attempted.
     for (const connection of this.dealerConnections.values()) {
-      connection.dealer.linger = 0;
+      connection.dealer.linger = DEALER_CLOSE_LINGER_MS;
       connection.dealer.close();
     }
     this.dealerConnections.clear();
@@ -239,7 +265,13 @@ export class ZeroMQTransport implements Transport {
     const envelope = { type: "message", payload: message };
     const serializedEnvelope = JSON.stringify(envelope);
 
-    await this.sendMessage(nodeId, connection, serializedEnvelope);
+    const sending = this.sendMessage(nodeId, connection, serializedEnvelope);
+    this.inFlightSends.add(sending);
+    try {
+      await sending;
+    } finally {
+      this.inFlightSends.delete(sending);
+    }
   }
 
   async publish(topic: string, message: any): Promise<void> {

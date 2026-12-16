@@ -714,9 +714,12 @@ class WorkerSupervisor extends Actor {
   whichever failure detector notices first (the heartbeat or the gossip failure timeout), and only
   once per watch. Linked actors receive an exit signal with the same reason, and remote children
   are handled as crashed.
-- Graceful leave: if the node shuts down cleanly or calls `leave()`, remaining watches and links
-  to its actors are closed with reason `{ type: "normal" }` once the cluster removes the node
-  (after the gossip failure timeout). Linked actors are not crashed by this.
+- Clean shutdown: `system.shutdown()` stops every actor the way `stop()` does, so watchers and
+  linked actors (local and remote) immediately receive `down` / an exit signal with reason
+  `{ type: "normal" }`. Linked actors are not crashed by this.
+- Graceful leave: if the node calls `leave()` without stopping its actors, remaining watches and
+  links to its actors are closed with reason `{ type: "normal" }` once the cluster removes the
+  node (after the gossip failure timeout).
 
 See `examples/high-level/watching.ts` and `examples/low-level/actor_watching.ts` for more examples.
 
@@ -1640,7 +1643,7 @@ process.on("SIGINT", () => shutdownNode(system, cluster, transport));
 
 ### Shutdown Sequence
 
-1. **ActorSystem.shutdown()**: Stops accepting new spawns, drains mailboxes, calls `terminate()` on all actors, unregisters named actors
+1. **ActorSystem.shutdown()**: Stops accepting new spawns, drains mailboxes, then stops every actor as `stop()` does (children first, including remote children; timers cancelled; watchers and linked actors notified with reason `normal`; names unregistered). Everything is bounded by `timeout`: actors that don't finish in time are force-cleaned.
 2. **DistributedCluster.leave()**: Broadcasts "leaving" status to peers so they immediately remove this node from membership (instead of waiting for failure timeout)
 3. **Transport.disconnect()**: Closes network connections
 
