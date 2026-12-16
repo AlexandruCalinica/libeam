@@ -119,6 +119,16 @@ describe("names and process groups after a quick node restart", () => {
     );
 
     await crash(b1);
+    // ZeroMQ releases bound ports asynchronously after close(). A real
+    // restarted process starts after the old one is gone, so wait for that.
+    await vi.waitFor(
+      async () => {
+        expect(await isFreeTcp(bPort)).toBe(true);
+        expect(await isFreeTcp(bPort + 1)).toBe(true);
+        expect(await isFreeUdp(bPort + 2)).toBe(true);
+      },
+      { timeout: 5000, interval: 50 },
+    );
     const b2 = await startNode("b", bPort, seeds);
     running.push(b2);
     b2.register(Svc);
