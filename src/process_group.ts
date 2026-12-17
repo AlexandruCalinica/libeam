@@ -1,4 +1,4 @@
-import { Transport } from "./transport.js";
+import { Transport, publishQuietly } from "./transport.js";
 import { Cluster } from "./cluster.js";
 import { createLogger, Logger } from "./logger.js";
 
@@ -24,6 +24,8 @@ export class ProcessGroupManager {
   private readonly groups = new Map<string, Map<string, GroupMember>>();
   private readonly log: Logger;
   private readonly resyncTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** Set by disconnect(): no more publishes, resyncs or membership handling. */
+  private closed = false;
 
   constructor(
     private readonly nodeId: string,
@@ -44,6 +46,7 @@ export class ProcessGroupManager {
   }
 
   async disconnect(): Promise<void> {
+    this.closed = true;
     for (const timer of this.resyncTimers) clearTimeout(timer);
     this.resyncTimers.clear();
     this.groups.clear();
@@ -57,7 +60,7 @@ export class ProcessGroupManager {
     }
     members.set(member.actorId, member);
 
-    this.transport.publish("pg:updates", {
+    this.publish({
       type: "join",
       group,
       member,
@@ -78,7 +81,7 @@ export class ProcessGroupManager {
       this.groups.delete(group);
     }
 
-    this.transport.publish("pg:updates", {
+    this.publish({
       type: "leave",
       group,
       member,
@@ -95,7 +98,7 @@ export class ProcessGroupManager {
         if (members.size === 0) {
           this.groups.delete(group);
         }
-        this.transport.publish("pg:updates", {
+        this.publish({
           type: "leave",
           group,
           member,
@@ -159,10 +162,11 @@ export class ProcessGroupManager {
    * asynchronously and early publishes can be lost.
    */
   private handlePeerRestart(nodeId: string): void {
+    if (this.closed) return;
     this.handlePeerLeave(nodeId);
     const resync = () => {
       this.republishLocal();
-      this.transport.publish("pg:updates", {
+      this.publish({
         type: "sync",
         nodeId,
       } satisfies ProcessGroupSyncRequest);
@@ -176,6 +180,7 @@ export class ProcessGroupManager {
    * can be lost.
    */
   private repeatWithBackoff(fn: () => void): void {
+    if (this.closed) return;
     fn();
     for (const delayMs of [500, 2000]) {
       const timer = setTimeout(() => {
@@ -188,6 +193,7 @@ export class ProcessGroupManager {
   }
 
   private handlePeerLeave(nodeId: string): void {
+    if (this.closed) return;
     for (const [group, members] of this.groups) {
       const toRemove: string[] = [];
       for (const [actorId, member] of members) {
@@ -207,7 +213,17 @@ export class ProcessGroupManager {
 
   /** Send our members to the new peer (repeated: see repeatWithBackoff). */
   private handlePeerJoin(_nodeId: string): void {
+    if (this.closed) return;
     this.repeatWithBackoff(() => this.republishLocal());
+  }
+
+  private publish(message: ProcessGroupUpdate | ProcessGroupSyncRequest): void {
+    if (this.closed) return;
+    publishQuietly(this.transport, "pg:updates", message, (err) =>
+      this.log.debug("Process group publish failed", {
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
   }
 
   /** Re-sends a join for every local member of every group. */
@@ -215,7 +231,7 @@ export class ProcessGroupManager {
     for (const [group, members] of this.groups) {
       for (const member of members.values()) {
         if (member.nodeId === this.nodeId) {
-          this.transport.publish("pg:updates", {
+          this.publish({
             type: "join",
             group,
             member,

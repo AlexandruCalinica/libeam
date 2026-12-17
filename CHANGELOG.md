@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.6
+
+### Fixes
+
+- **No more "Socket is closed" unhandled rejections after shutdown.**
+  - The cause: after a peer joined or restarted, process groups and the
+    registry resend their state after 500 ms and 2 s. `shutdown()` never
+    stopped process groups, and stopped the registry only after closing the
+    transport. When a system shut down inside that window, a pending resend
+    published on the closed transport, and the rejected publish was never
+    caught.
+  - `shutdown()` now stops process groups and the registry before the
+    transport.
+  - Once stopped, both ignore membership changes and send nothing more.
+  - Their fire-and-forget publishes now catch failures instead of leaving
+    unhandled rejections.
+
 ## 0.5.5
 
 ### Fixes

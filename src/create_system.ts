@@ -189,6 +189,7 @@ class SystemImpl implements System {
     keyring?: Keyring,
     /** @internal Exposed for test infrastructure (node_worker resync) */
     readonly registrySync?: RegistrySync,
+    private readonly processGroups?: ProcessGroupManager,
   ) {
     this.nodeId = system.id;
     this.keyring = keyring;
@@ -232,11 +233,13 @@ class SystemImpl implements System {
       await this.clusterLeave();
     }
 
-    // 3. Disconnect transport
-    await this.transport.disconnect();
-
-    // 4. Disconnect registry
+    // 3. Stop process-group and registry sync (pending resync timers,
+    // membership handlers) before the transport they publish on closes.
+    await this.processGroups?.disconnect();
     await this.registry.disconnect();
+
+    // 4. Disconnect transport
+    await this.transport.disconnect();
   }
 
   async stop(ref: ActorRef): Promise<void> {
@@ -283,7 +286,7 @@ function createLocalSystem(config?: LocalConfig): System {
   );
   system.start();
 
-  return new SystemImpl(system, transport, cluster, registry);
+  return new SystemImpl(system, transport, cluster, registry, undefined, undefined, undefined, processGroups);
 }
 
 interface ResolvedAuth {
@@ -448,7 +451,16 @@ async function createDistributedSystem(config: DistributedConfig): Promise<Syste
   };
 
   const keyring = keyringAuth ? new KeyringImpl(keyringAuth, zmqTransport) : undefined;
-  const systemImpl = new SystemImpl(system, transport, cluster, registry, clusterLeave, keyring, registrySync);
+  const systemImpl = new SystemImpl(
+    system,
+    transport,
+    cluster,
+    registry,
+    clusterLeave,
+    keyring,
+    registrySync,
+    processGroups,
+  );
 
   if (config.ready) {
     try {
