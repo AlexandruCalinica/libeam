@@ -2429,6 +2429,8 @@ Each libeam node uses 3 consecutive ports:
 
 When you pass `port: 5000` to `createSystem`, it binds RPC on 5000, PUB on 5001, and gossip on 5002.
 
+To choose each port yourself, pass `ports: { rpc, pub, gossip }` instead. Since 0.5.5, each node announces its PUB address through gossip, so `pub` does not have to be `rpc + 1`. Peers on 0.5.4 or older don't announce it, so for them the RPC port + 1 is assumed. In a cluster that mixes in such versions, keep `pub` at `rpc + 1`.
+
 ### Environment Variables
 
 | Variable | Description | Example |

@@ -82,9 +82,11 @@ export interface Transport {
    * Replaces the known peer list with their physical addresses.
    * `peers` is the complete list of peers: any known peer missing from it is
    * removed. Callers must pass every live peer, not only the one that changed.
-   * @param peers Array of [nodeId, physicalAddress] tuples.
+   * @param peers Array of [nodeId, physicalAddress, pubAddress?] tuples. The
+   *   optional third element is the peer's PUB address, when the transport
+   *   uses one and the peer announced it.
    */
-  updatePeers(peers: Array<[nodeId: string, address: string]>): void;
+  updatePeers(peers: Array<[nodeId: string, address: string, pubAddress?: string]>): void;
 
   /**
    * Connects the transport.

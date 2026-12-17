@@ -4,10 +4,10 @@
 // nodes'. A relayed copy of a departed node's name must not bring the name
 // back after this node already dropped it on member_leave.
 
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { Cluster } from "../src/cluster";
-import { RegistrySync } from "../src/registry_sync";
+import { RegistrySync, DEPARTED_NODE_TTL_MS } from "../src/registry_sync";
 import { Transport } from "../src/transport";
 
 /** In-process PUB/SUB bus: each node's publishes reach the other subscribers. */
@@ -93,5 +93,38 @@ describe("registry relays after a node leaves", () => {
     a.cluster.emit("member_restart", "C");
     await c2.registry.register("c-svc2", "C", "c-3");
     expect(await a.registry.lookup("c-svc2")).toEqual({ nodeId: "C", actorId: "c-3" });
+  });
+});
+
+describe("departed-node expiry", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("blocks relays within the TTL and forgets departed nodes after it", async () => {
+    vi.useFakeTimers();
+    const bus = new Bus();
+    const make = async (nodeId: string) => {
+      const cluster = new EventCluster(nodeId);
+      const registry = new RegistrySync(nodeId, bus.transport(nodeId), cluster);
+      await registry.connect();
+      return { cluster, registry };
+    };
+    const a = await make("A");
+    const b = await make("B");
+    await b.registry.register("x-svc", "X", "x-1"); // B knows a name owned by X
+
+    for (const id of ["X", "Y", "Z"]) a.cluster.emit("member_leave", id);
+    const departed = () => (a.registry as any).departedNodes as Map<string, number>;
+    expect(departed().size).toBe(3);
+
+    vi.advanceTimersByTime(DEPARTED_NODE_TTL_MS - 1000);
+    b.registry.republishAll();
+    expect(await a.registry.lookup("x-svc")).toBeNull();
+
+    vi.advanceTimersByTime(2000);
+    a.cluster.emit("member_leave", "W"); // the next leave prunes expired entries
+    expect([...departed().keys()]).toEqual(["W"]);
+
+    await a.registry.disconnect();
+    await b.registry.disconnect();
   });
 });

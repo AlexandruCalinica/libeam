@@ -395,6 +395,7 @@ async function createDistributedSystem(config: DistributedConfig): Promise<Syste
     gossipOptions,
     gossipAuth ?? undefined,
     config.roles,
+    `tcp://${advertiseAddr}:${pubPort}`,
   );
 
   // 3. Setup cluster (wraps gossip protocol)
@@ -405,10 +406,10 @@ async function createDistributedSystem(config: DistributedConfig): Promise<Syste
   // updatePeers() takes the complete peer list, so always pass every live
   // peer: passing only the changed peer would drop all the others.
   const syncTransportPeers = () => {
-    const peers: Array<[string, string]> = [];
+    const peers: Array<[string, string, string?]> = [];
     for (const peer of cluster.getLivePeers()) {
       if (peer.id !== nodeId && peer.address) {
-        peers.push([peer.id, peer.address]);
+        peers.push([peer.id, peer.address, peer.pubAddress]);
       }
     }
     transport.updatePeers(peers);

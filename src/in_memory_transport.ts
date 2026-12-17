@@ -39,7 +39,7 @@ export class InMemoryTransport implements Transport {
     this.peers.clear();
   }
 
-  updatePeers(peers: Array<[nodeId: string, address: string]>): void {
+  updatePeers(peers: Array<[nodeId: string, address: string, pubAddress?: string]>): void {
     // For in-memory transport, address is ignored
     // Peers must be manually wired via setPeer()
     // This is fine for testing

@@ -6,6 +6,13 @@ import { Cluster, MemberRestartInfo } from "./cluster.js";
 import { VectorClock } from "./vector_clock.js";
 import { Registry, ActorLocation } from "./registry.js";
 
+/**
+ * How long a departed node's names stay blocked. Relayed copies arrive within
+ * a resync cycle (2 s) or a gossip failure timeout of the leave, so this only
+ * bounds memory when node ids are never reused.
+ */
+export const DEPARTED_NODE_TTL_MS = 5 * 60_000;
+
 export interface ActorRegistration {
   name: string;
   nodeId: string;
@@ -37,11 +44,12 @@ export class RegistrySync extends EventEmitter implements Registry {
   private registrations = new Map<string, ActorRegistration>();
   private resyncTimers = new Set<ReturnType<typeof setTimeout>>();
   /**
-   * Nodes that left and have not joined or restarted since. Their names are
-   * dropped on leave; a copy re-published by a third node (republishAll
-   * relays every known name) must not bring them back.
+   * Nodes that left and have not joined or restarted since, with the time they
+   * left. Their names are dropped on leave; a copy re-published by a third
+   * node (republishAll relays every known name) must not bring them back.
+   * Entries expire after DEPARTED_NODE_TTL_MS.
    */
-  private departedNodes = new Set<string>();
+  private departedNodes = new Map<string, number>();
 
   constructor(
     private nodeId: string,
@@ -185,7 +193,7 @@ export class RegistrySync extends EventEmitter implements Registry {
     const update: RegistryUpdate = message;
     const registration = this.deserializeRegistration(update.registration);
 
-    if (update.type !== "unregister" && this.departedNodes.has(registration.nodeId)) {
+    if (update.type !== "unregister" && this.hasDeparted(registration.nodeId)) {
       return;
     }
 
@@ -253,8 +261,20 @@ export class RegistrySync extends EventEmitter implements Registry {
     // If 'before', ignore (we have newer version)
   }
 
+  private hasDeparted(nodeId: string): boolean {
+    const leftAt = this.departedNodes.get(nodeId);
+    if (leftAt === undefined) return false;
+    if (Date.now() - leftAt < DEPARTED_NODE_TTL_MS) return true;
+    this.departedNodes.delete(nodeId);
+    return false;
+  }
+
   private handlePeerLeave(nodeId: string): void {
-    this.departedNodes.add(nodeId);
+    const now = Date.now();
+    for (const [id, leftAt] of this.departedNodes) {
+      if (now - leftAt >= DEPARTED_NODE_TTL_MS) this.departedNodes.delete(id);
+    }
+    this.departedNodes.set(nodeId, now);
     // Cleanup all actors owned by dead node
     const actorsToRemove: string[] = [];
 
@@ -313,7 +333,7 @@ export class RegistrySync extends EventEmitter implements Registry {
   }
 
    private syncPeers(): void {
-     const peerList: Array<[string, string]> = [];
+     const peerList: Array<[string, string, string?]> = [];
      
      if (this.membership.getLivePeers) {
        const peers = this.membership.getLivePeers();
@@ -322,7 +342,7 @@ export class RegistrySync extends EventEmitter implements Registry {
            // ClusterPeer may have address property (from DistributedCluster)
            const address = (peer as any).address;
            if (address) {
-             peerList.push([peer.id, address]);
+             peerList.push([peer.id, address, (peer as any).pubAddress]);
            }
          }
        }
