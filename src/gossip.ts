@@ -11,6 +11,11 @@ export interface PeerState {
   id: string;
   /** ZeroMQ address for RPC communication (e.g., tcp://127.0.0.1:5555). */
   address: string;
+  /**
+   * ZeroMQ address of the node's PUB socket (e.g., tcp://127.0.0.1:5556).
+   * Absent from nodes older than 0.5.5; peers then assume RPC port + 1.
+   */
+  pubAddress?: string;
   /** Current heartbeat counter of the peer. */
   heartbeat: number;
   /** Generation counter of the peer, incremented on restart. */

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.5
+
+### Fixes
+
+- **`ports: { rpc, pub, gossip }` works when `pub` is not `rpc + 1`.** Each
+  node now announces its PUB address through gossip (a new optional
+  `pubAddress` on `PeerState`). `ZeroMQTransport` uses the announced address.
+  Before this release it always assumed the peer's RPC port + 1, so with any
+  other `pub` port, names and process groups silently never reached other
+  nodes. `Transport.updatePeers()` tuples take the PUB address as an optional
+  third element.
+- **The registry forgets departed nodes after 5 minutes**
+  (`DEPARTED_NODE_TTL_MS`). 0.5.4 blocked relayed names of a node that left
+  until the node joined or restarted again. With node ids that are never
+  reused, that list only grew.
+
+### Compatibility
+
+- Nodes on 0.5.4 or older don't announce a PUB address. For them, peers still
+  assume the RPC port + 1, so mixed clusters work as before as long as those
+  nodes keep `pub` at `rpc + 1`. Older nodes keep the new field when they relay
+  gossip, but ignore it themselves: they still reach a 0.5.5 node's PUB socket
+  at its RPC port + 1.
+
 ## 0.5.4
 
 ### Fixes

@@ -16,6 +16,7 @@ import {
   PlacementEngine,
 } from "../src";
 import type { PeerState, System } from "../src";
+import { freePortRange } from "./fixtures/ports";
 
 class PlacementTestActor extends Actor {}
 
@@ -109,22 +110,6 @@ class RoleAwareMockCluster implements Cluster {
       (this.memberRoles.get(nodeId) ?? []).includes(role),
     );
   }
-}
-
-async function getFreeUdpPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const socket = dgram.createSocket("udp4");
-    socket.once("error", reject);
-    socket.bind(0, "127.0.0.1", () => {
-      const address = socket.address();
-      if (typeof address === "string") {
-        reject(new Error("unexpected udp address"));
-        return;
-      }
-      const port = address.port;
-      socket.close(() => resolve(port));
-    });
-  });
 }
 
 describe("PeerState roles propagation (via MockGossipProtocol)", () => {
@@ -373,13 +358,12 @@ describe("Config: createSystem with roles", () => {
   });
 
   it("createSystem distributed without roles keeps self roles undefined", async () => {
-    const rpcPort = await getFreeUdpPort();
-    const pubPort = await getFreeUdpPort();
-    const gossipPort = await getFreeUdpPort();
+    // rpc and pub are TCP: probe them as TCP, outside the ephemeral range.
+    const base = await freePortRange();
 
     distributedSystem = await createSystem({
       type: "distributed",
-      ports: { rpc: rpcPort, pub: pubPort, gossip: gossipPort },
+      ports: { rpc: base, pub: base + 1, gossip: base + 2 },
       seedNodes: [],
     });
 

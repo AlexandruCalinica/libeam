@@ -40,12 +40,14 @@ export class GossipProtocol extends EventEmitter {
     private readonly options: GossipOptions,
     private readonly auth?: Authenticator,
     roles?: string[],
+    pubAddress?: string, // ZeroMQ PUB address, if known
   ) {
     super();
     this.log = createLogger("GossipProtocol", nodeId).child({ gossipAddress });
     this.self = {
       id: nodeId,
       address: rpcAddress,
+      ...(pubAddress ? { pubAddress } : {}),
       heartbeat: 0,
       generation: Date.now(),
       gossipAddress: gossipAddress, // Store full address as string

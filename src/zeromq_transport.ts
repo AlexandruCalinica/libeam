@@ -205,33 +205,40 @@ export class ZeroMQTransport implements Transport {
    * so the SUB socket never connects to the same endpoint twice (a repeated
    * connect stops the socket from delivering messages).
    */
-  updatePeers(peers: Array<[nodeId: string, address: string]>): void {
-    const wanted = new Map<string, string>();
-    for (const [peerId, rpcAddress] of peers) {
-      if (peerId !== this.nodeId) wanted.set(peerId, rpcAddress);
+  updatePeers(peers: Array<[nodeId: string, address: string, pubAddress?: string]>): void {
+    const wanted = new Map<string, { rpc: string; pub: string }>();
+    for (const [peerId, rpcAddress, announcedPub] of peers) {
+      if (peerId === this.nodeId) continue;
+      const pub = announcedPub ?? ZeroMQTransport.defaultPubAddress(rpcAddress);
+      if (pub) wanted.set(peerId, { rpc: rpcAddress, pub });
     }
 
     for (const [peerId, addresses] of Array.from(this.peerAddresses.entries())) {
-      if (wanted.get(peerId) !== addresses.rpc) {
+      const next = wanted.get(peerId);
+      if (!next || next.rpc !== addresses.rpc || next.pub !== addresses.pub) {
         this.removePeer(peerId);
       }
     }
 
-    for (const [peerId, rpcAddress] of wanted) {
+    for (const [peerId, addresses] of wanted) {
       if (this.peerAddresses.has(peerId)) continue;
-      const match = rpcAddress.match(/tcp:\/\/([^:]+):(\d+)/);
-      if (!match) continue;
-      const host = match[1];
-      const rpcPort = parseInt(match[2], 10);
-      const pubPort = rpcPort + 1;
-      const pubAddress = `tcp://${host}:${pubPort}`;
-
-      this.peerAddresses.set(peerId, { rpc: rpcAddress, pub: pubAddress });
+      const pubAddress = addresses.pub;
+      this.peerAddresses.set(peerId, addresses);
 
       if (this.subSocket) {
         this.subSocket.connect(pubAddress);
       }
     }
+  }
+
+  /**
+   * PUB address of a peer that did not announce one (nodes older than
+   * 0.5.5): its RPC port + 1, the layout of createSystem's single `port`.
+   */
+  private static defaultPubAddress(rpcAddress: string): string | undefined {
+    const match = rpcAddress.match(/tcp:\/\/([^:]+):(\d+)/);
+    if (!match) return undefined;
+    return `tcp://${match[1]}:${parseInt(match[2], 10) + 1}`;
   }
 
   private removePeer(peerId: string): void {
