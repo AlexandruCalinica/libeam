@@ -167,11 +167,20 @@ export class ProcessGroupManager {
         nodeId,
       } satisfies ProcessGroupSyncRequest);
     };
-    resync();
+    this.repeatWithBackoff(resync);
+  }
+
+  /**
+   * Runs `fn` now and again after 500 ms and 2 s: PUB/SUB connections are
+   * set up asynchronously, so publishes made right after a membership change
+   * can be lost.
+   */
+  private repeatWithBackoff(fn: () => void): void {
+    fn();
     for (const delayMs of [500, 2000]) {
       const timer = setTimeout(() => {
         this.resyncTimers.delete(timer);
-        resync();
+        fn();
       }, delayMs);
       timer.unref?.();
       this.resyncTimers.add(timer);
@@ -196,8 +205,9 @@ export class ProcessGroupManager {
     this.log.debug("Cleaned up groups for departed node", { nodeId });
   }
 
+  /** Send our members to the new peer (repeated: see repeatWithBackoff). */
   private handlePeerJoin(_nodeId: string): void {
-    this.republishLocal();
+    this.repeatWithBackoff(() => this.republishLocal());
   }
 
   /** Re-sends a join for every local member of every group. */

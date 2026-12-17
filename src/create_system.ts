@@ -402,20 +402,21 @@ async function createDistributedSystem(config: DistributedConfig): Promise<Syste
 
   // 4. Wire cluster membership changes to transport BEFORE starting cluster
   // so that no member_join events are missed during gossip convergence.
-  cluster.on("member_join", (peerId: string) => {
-    const peer = cluster.getPeerState(peerId);
-    if (peer && peer.address) {
-      transport.updatePeers([[peerId, peer.address]]);
+  // updatePeers() takes the complete peer list, so always pass every live
+  // peer: passing only the changed peer would drop all the others.
+  const syncTransportPeers = () => {
+    const peers: Array<[string, string]> = [];
+    for (const peer of cluster.getLivePeers()) {
+      if (peer.id !== nodeId && peer.address) {
+        peers.push([peer.id, peer.address]);
+      }
     }
-  });
-
+    transport.updatePeers(peers);
+  };
+  cluster.on("member_join", syncTransportPeers);
   // A restarted node may come back on a different address.
-  cluster.on("member_restart", (peerId: string) => {
-    const peer = cluster.getPeerState(peerId);
-    if (peer && peer.address) {
-      transport.updatePeers([[peerId, peer.address]]);
-    }
-  });
+  cluster.on("member_restart", syncTransportPeers);
+  cluster.on("member_leave", syncTransportPeers);
 
   await cluster.start();
 

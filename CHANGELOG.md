@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.4
+
+### Fixes
+
+- **Clusters of three or more nodes now share names and process groups.**
+  Before this release, nodes that joined after the first two never received
+  other nodes' registered names or group members, so `getActorByName` returned
+  `null` for remote names. Two-node clusters were not affected.
+  - `createSystem` called `transport.updatePeers()` with only the joining peer
+    on each `member_join`. `ZeroMQTransport.updatePeers()` treats its argument
+    as the complete peer list, so it dropped every other peer, and the next
+    full update connected the SUB socket to the same endpoint a second time.
+    After that the SUB socket stopped delivering messages from every peer.
+  - `createSystem` now passes every live peer on join, restart and leave.
+  - `ZeroMQTransport.updatePeers()` connects each peer's PUB endpoint once.
+    For a peer that is removed, it disconnects only that peer's endpoint and
+    keeps the topic subscriptions (it used to call `unsubscribe()` with no
+    topic and leave the endpoint connected). A peer whose address changed is
+    reconnected.
+- **Process groups re-send their members after 500 ms and 2 s when a node
+  joins,** as the registry already did. The first publishes on a new PUB/SUB
+  connection can be lost, so members could stay missing on the new node.
+- **A node's names stay gone after it leaves.** The registry's anti-entropy
+  re-sends every name it knows, including other nodes' names. A node that had
+  not yet seen the leave could re-send the departed node's names to nodes
+  that had already dropped them. The registry now ignores registrations owned
+  by a node that left, until that node joins or restarts again.
+
+### Known issues
+
+- `ZeroMQTransport` still derives a peer's PUB address as its RPC port + 1.
+  With `ports: { rpc, pub }` where `pub` is not `rpc + 1`, names and process
+  groups do not reach other nodes. Use the single `port` option, or set
+  `pub` to `rpc + 1`.
+
 ## 0.5.3
 
 ### Fixes
