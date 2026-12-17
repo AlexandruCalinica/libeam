@@ -6,45 +6,8 @@
 // names and process groups must reflect the new incarnation on both sides.
 
 import { describe, it, expect, afterEach, vi } from "vitest";
-import * as net from "net";
-import * as dgram from "dgram";
 import { Actor, createSystem, System } from "../src";
-
-function isFreeTcp(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const server = net.createServer();
-    server.once("error", () => resolve(false));
-    server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
-  });
-}
-
-function isFreeUdp(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = dgram.createSocket("udp4");
-    socket.once("error", () => resolve(false));
-    socket.bind(port, "127.0.0.1", () => socket.close(() => resolve(true)));
-  });
-}
-
-/**
- * A base port with rpc (base), pub (base+1) and gossip (base+2, UDP) free:
- * createSystem's single-`port` layout. Chosen below Linux's default
- * ephemeral range (32768+) so it can't collide with port-0 allocations made
- * by other tests running in parallel.
- */
-async function freePortRange(): Promise<number> {
-  for (let i = 0; i < 50; i++) {
-    const base = 20_000 + Math.floor(Math.random() * 12_000);
-    if (
-      (await isFreeTcp(base)) &&
-      (await isFreeTcp(base + 1)) &&
-      (await isFreeUdp(base + 2))
-    ) {
-      return base;
-    }
-  }
-  throw new Error("no free port range");
-}
+import { freePortRange, isFreeTcp, isFreeUdp } from "./fixtures/ports";
 
 class Svc extends Actor {
   handleCall(): string {
@@ -93,8 +56,7 @@ describe("names and process groups after a quick node restart", () => {
 
   it("resolves the new incarnation and drops the old one on both nodes", async () => {
     const aPort = await freePortRange();
-    let bPort = await freePortRange();
-    while (Math.abs(bPort - aPort) < 3) bPort = await freePortRange();
+    const bPort = await freePortRange([aPort]);
     const seeds = [`127.0.0.1:${aPort + 2}`];
 
     const a = await startNode("a", aPort, []);

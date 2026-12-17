@@ -197,42 +197,64 @@ export class ZeroMQTransport implements Transport {
     this.dealerConnections.clear();
   }
 
+  /**
+   * Replaces the known peer list. `peers` is the complete list: known peers
+   * missing from it are removed (their SUB endpoint is disconnected and their
+   * dealer closed), new peers are connected, and peers whose address changed
+   * are reconnected. Peers already known at the same address are untouched,
+   * so the SUB socket never connects to the same endpoint twice (a repeated
+   * connect stops the socket from delivering messages).
+   */
   updatePeers(peers: Array<[nodeId: string, address: string]>): void {
-    const newPeerIds = new Set(peers.map(([id]) => id));
-
-    for (const [peerId] of this.peerAddresses.entries()) {
-      if (!newPeerIds.has(peerId)) {
-        if (this.subSocket) {
-          this.subSocket.unsubscribe();
-        }
-
-        const connection = this.dealerConnections.get(peerId);
-        if (connection) {
-          connection.dealer.close();
-          this.dealerConnections.delete(peerId);
-        }
-
-        this.peerAddresses.delete(peerId);
-      }
-    }
-
+    const wanted = new Map<string, string>();
     for (const [peerId, rpcAddress] of peers) {
-      if (!this.peerAddresses.has(peerId) && peerId !== this.nodeId) {
-        const match = rpcAddress.match(/tcp:\/\/([^:]+):(\d+)/);
-        if (match) {
-          const host = match[1];
-          const rpcPort = parseInt(match[2], 10);
-          const pubPort = rpcPort + 1;
-          const pubAddress = `tcp://${host}:${pubPort}`;
+      if (peerId !== this.nodeId) wanted.set(peerId, rpcAddress);
+    }
 
-          this.peerAddresses.set(peerId, { rpc: rpcAddress, pub: pubAddress });
-
-          if (this.subSocket) {
-            this.subSocket.connect(pubAddress);
-          }
-        }
+    for (const [peerId, addresses] of Array.from(this.peerAddresses.entries())) {
+      if (wanted.get(peerId) !== addresses.rpc) {
+        this.removePeer(peerId);
       }
     }
+
+    for (const [peerId, rpcAddress] of wanted) {
+      if (this.peerAddresses.has(peerId)) continue;
+      const match = rpcAddress.match(/tcp:\/\/([^:]+):(\d+)/);
+      if (!match) continue;
+      const host = match[1];
+      const rpcPort = parseInt(match[2], 10);
+      const pubPort = rpcPort + 1;
+      const pubAddress = `tcp://${host}:${pubPort}`;
+
+      this.peerAddresses.set(peerId, { rpc: rpcAddress, pub: pubAddress });
+
+      if (this.subSocket) {
+        this.subSocket.connect(pubAddress);
+      }
+    }
+  }
+
+  private removePeer(peerId: string): void {
+    const addresses = this.peerAddresses.get(peerId);
+    if (!addresses) return;
+
+    // Subscriptions are per topic, not per peer: only drop this peer's
+    // endpoint, keep the topic subscriptions.
+    if (this.subSocket) {
+      try {
+        this.subSocket.disconnect(addresses.pub);
+      } catch {
+        // Not connected (e.g. the socket was recreated); nothing to undo.
+      }
+    }
+
+    const connection = this.dealerConnections.get(peerId);
+    if (connection) {
+      connection.dealer.close();
+      this.dealerConnections.delete(peerId);
+    }
+
+    this.peerAddresses.delete(peerId);
   }
 
   async request(nodeId: string, message: any, timeout: number): Promise<any> {

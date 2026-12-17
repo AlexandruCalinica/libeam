@@ -79,8 +79,9 @@ export interface Transport {
   onMessage(handler: MessageHandler): void;
 
   /**
-   * Updates the known peer list with their physical addresses.
-   * Called by the membership layer when nodes join or leave.
+   * Replaces the known peer list with their physical addresses.
+   * `peers` is the complete list of peers: any known peer missing from it is
+   * removed. Callers must pass every live peer, not only the one that changed.
    * @param peers Array of [nodeId, physicalAddress] tuples.
    */
   updatePeers(peers: Array<[nodeId: string, address: string]>): void;

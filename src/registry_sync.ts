@@ -36,6 +36,12 @@ export class RegistrySync extends EventEmitter implements Registry {
   private localClock: VectorClock;
   private registrations = new Map<string, ActorRegistration>();
   private resyncTimers = new Set<ReturnType<typeof setTimeout>>();
+  /**
+   * Nodes that left and have not joined or restarted since. Their names are
+   * dropped on leave; a copy re-published by a third node (republishAll
+   * relays every known name) must not bring them back.
+   */
+  private departedNodes = new Set<string>();
 
   constructor(
     private nodeId: string,
@@ -69,6 +75,7 @@ export class RegistrySync extends EventEmitter implements Registry {
     for (const timer of this.resyncTimers) clearTimeout(timer);
     this.resyncTimers.clear();
     this.registrations.clear();
+    this.departedNodes.clear();
   }
 
   /**
@@ -178,6 +185,10 @@ export class RegistrySync extends EventEmitter implements Registry {
     const update: RegistryUpdate = message;
     const registration = this.deserializeRegistration(update.registration);
 
+    if (update.type !== "unregister" && this.departedNodes.has(registration.nodeId)) {
+      return;
+    }
+
     if (update.type === "unregister") {
       // Remove from local registry
       const existing = this.registrations.get(registration.name);
@@ -243,6 +254,7 @@ export class RegistrySync extends EventEmitter implements Registry {
   }
 
   private handlePeerLeave(nodeId: string): void {
+    this.departedNodes.add(nodeId);
     // Cleanup all actors owned by dead node
     const actorsToRemove: string[] = [];
 
@@ -266,6 +278,7 @@ export class RegistrySync extends EventEmitter implements Registry {
    * which starts with an empty registry.
    */
   private handlePeerRestart(nodeId: string, info?: MemberRestartInfo): void {
+    this.departedNodes.delete(nodeId);
     for (const [name, reg] of Array.from(this.registrations.entries())) {
       if (reg.nodeId !== nodeId) continue;
       // Registrations the new incarnation already sent are newer than its
@@ -278,6 +291,7 @@ export class RegistrySync extends EventEmitter implements Registry {
   }
 
   private handlePeerJoin(nodeId: string): void {
+    this.departedNodes.delete(nodeId);
     this.syncPeers();
 
     // Anti-entropy: send full state to new peer.
