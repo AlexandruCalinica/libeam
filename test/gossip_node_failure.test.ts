@@ -103,9 +103,14 @@ async function startNode(nodeId: string, timing: Timing, seeds: string[]): Promi
     },
   );
   const cluster = new DistributedCluster(gossip);
-  cluster.on("member_join", (peerId: string) => {
-    const peer = cluster.getPeerState(peerId);
-    if (peer?.address) transport.updatePeers([[peerId, peer.address]]);
+  // updatePeers() takes the complete peer list.
+  cluster.on("member_join", () => {
+    transport.updatePeers(
+      cluster
+        .getLivePeers()
+        .filter((p) => p.id !== nodeId && p.address)
+        .map((p) => [p.id, p.address] as [string, string]),
+    );
   });
   await cluster.start();
   const system = new ActorSystem(

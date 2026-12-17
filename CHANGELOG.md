@@ -12,7 +12,11 @@
     on each `member_join`. `ZeroMQTransport.updatePeers()` treats its argument
     as the complete peer list, so it dropped every other peer, and the next
     full update connected the SUB socket to the same endpoint a second time.
-    After that the SUB socket stopped delivering messages from every peer.
+    With zeromq 6.5.0, that second connect left the SUB socket receiving
+    nothing from any peer: the receive loop stayed alive but got no messages.
+    (A minimal standalone zeromq script did not reproduce this, so the exact
+    mechanism inside zeromq is not isolated. Connecting each endpoint once
+    fixes it.)
   - `createSystem` now passes every live peer on join, restart and leave.
   - `ZeroMQTransport.updatePeers()` connects each peer's PUB endpoint once.
     For a peer that is removed, it disconnects only that peer's endpoint and
