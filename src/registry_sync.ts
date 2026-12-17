@@ -1,7 +1,7 @@
 // src/registry_sync.ts
 
 import { EventEmitter } from "node:events";
-import { Transport } from "./transport.js";
+import { Transport, publishQuietly } from "./transport.js";
 import { Cluster, MemberRestartInfo } from "./cluster.js";
 import { VectorClock } from "./vector_clock.js";
 import { Registry, ActorLocation } from "./registry.js";
@@ -50,6 +50,8 @@ export class RegistrySync extends EventEmitter implements Registry {
    * Entries expire after DEPARTED_NODE_TTL_MS.
    */
   private departedNodes = new Map<string, number>();
+  /** Set by disconnect(): no more publishes, resyncs or membership handling. */
+  private closed = false;
 
   constructor(
     private nodeId: string,
@@ -80,6 +82,7 @@ export class RegistrySync extends EventEmitter implements Registry {
 
   async disconnect(): Promise<void> {
     // Transport will handle unsubscribing when disconnected
+    this.closed = true;
     for (const timer of this.resyncTimers) clearTimeout(timer);
     this.resyncTimers.clear();
     this.registrations.clear();
@@ -107,7 +110,7 @@ export class RegistrySync extends EventEmitter implements Registry {
     this.registrations.set(name, registration);
 
     // Publish to all peers
-    this.transport.publish("registry:updates", {
+    this.publish({
       type: "register",
       registration: this.serializeRegistration(registration),
     });
@@ -122,7 +125,7 @@ export class RegistrySync extends EventEmitter implements Registry {
    */
   republishAll(): void {
     for (const reg of this.registrations.values()) {
-      this.transport.publish("registry:updates", {
+      this.publish({
         type: "register",
         registration: this.serializeRegistration(reg),
       });
@@ -148,7 +151,7 @@ export class RegistrySync extends EventEmitter implements Registry {
     };
 
     this.registrations.delete(name);
-    this.transport.publish("registry:updates", {
+    this.publish({
       type: "unregister",
       registration: this.serializeRegistration(update.registration),
     });
@@ -270,6 +273,7 @@ export class RegistrySync extends EventEmitter implements Registry {
   }
 
   private handlePeerLeave(nodeId: string): void {
+    if (this.closed) return;
     const now = Date.now();
     for (const [id, leftAt] of this.departedNodes) {
       if (now - leftAt >= DEPARTED_NODE_TTL_MS) this.departedNodes.delete(id);
@@ -298,6 +302,7 @@ export class RegistrySync extends EventEmitter implements Registry {
    * which starts with an empty registry.
    */
   private handlePeerRestart(nodeId: string, info?: MemberRestartInfo): void {
+    if (this.closed) return;
     this.departedNodes.delete(nodeId);
     for (const [name, reg] of Array.from(this.registrations.entries())) {
       if (reg.nodeId !== nodeId) continue;
@@ -311,6 +316,7 @@ export class RegistrySync extends EventEmitter implements Registry {
   }
 
   private handlePeerJoin(nodeId: string): void {
+    if (this.closed) return;
     this.departedNodes.delete(nodeId);
     this.syncPeers();
 
@@ -323,7 +329,15 @@ export class RegistrySync extends EventEmitter implements Registry {
     this.scheduleResync(2000);
   }
 
+  private publish(message: RegistryUpdate | { type: string; registration: any }): void {
+    if (this.closed) return;
+    // Failures (e.g. the transport closed during shutdown) are not fatal:
+    // anti-entropy resends on the next membership change.
+    publishQuietly(this.transport, "registry:updates", message);
+  }
+
   private scheduleResync(delayMs: number): void {
+    if (this.closed) return;
     const timer = setTimeout(() => {
       this.resyncTimers.delete(timer);
       this.republishAll();

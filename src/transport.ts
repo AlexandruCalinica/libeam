@@ -98,3 +98,22 @@ export interface Transport {
    */
   disconnect(): Promise<void>;
 }
+
+/**
+ * Publishes without awaiting, for fire-and-forget updates (registry and
+ * process-group sync). A failed publish (e.g. the transport closed during
+ * shutdown) is passed to `onError` instead of becoming an unhandled rejection.
+ */
+export function publishQuietly(
+  transport: Transport,
+  topic: string,
+  message: unknown,
+  onError?: (err: unknown) => void,
+): void {
+  try {
+    const result = transport.publish(topic, message) as Promise<void> | undefined;
+    result?.catch?.((err: unknown) => onError?.(err));
+  } catch (err) {
+    onError?.(err);
+  }
+}
